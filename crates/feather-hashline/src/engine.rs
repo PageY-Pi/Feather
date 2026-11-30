@@ -177,6 +177,12 @@ pub enum EngineError {
         "[E_MATCH_COUNT] replace_old must occur exactly once in the range, found {count}: {detail}"
     )]
     MatchCount { count: usize, detail: String },
+    // A fragment that is flanked by identifier characters on both sides sits inside
+    // a longer name, and replacing it rewrites text the request never mentioned:
+    // `Context` inside `AppContext` becomes `AppThemeContext`. The count check above
+    // cannot see this because the fragment still occurs exactly once.
+    #[error("[E_MATCH_NOT_ISOLATED] {0}")]
+    MatchNotIsolated(String),
     #[error("[E_INVALID_RANGE] {0}")]
     InvalidRange(String),
     #[error("[E_IO] {0}")]
@@ -551,6 +557,12 @@ impl AnchorMap {
                     ),
                 });
             }
+        }
+        // A lone occurrence can still sit inside a longer name. Refuse before the
+        // snapshot, so a refused call leaves both the file and the undo history
+        // untouched.
+        if let Some(problem) = embedded_match(&joined, replace_old, &self.anchors[a..=b], a + 1) {
+            return Err(EngineError::MatchNotIsolated(problem));
         }
 
         let snap = self.snapshot();
@@ -1096,6 +1108,99 @@ pub fn count_occurrences(haystack: &str, needle: &str) -> usize {
         from += pos + needle.len();
     }
     n
+}
+
+/// True when `c` can be part of a name rather than a delimiter around one.
+///
+/// Letters and digits cover ASCII and everything alphabetic in Unicode; `_` and `$`
+/// are the joiners Rust and JS allow inside an identifier. A combining mark continues
+/// the character it attaches to, so `e` + combining acute is one name, not two. An
+/// astral letter (a `char` above the BMP) is a letter like any other — `is_alphanumeric`
+/// already says so, and calling it out here keeps the reason visible.
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Find an occurrence of `needle` inside `haystack` that is embedded in a longer name.
+///
+/// Returns a message naming the first offending line and column, the offending row, and
+/// the identifier the match sits in — enough for the caller to retry without a `read`.
+/// Occurrences bounded by whitespace, punctuation, or the line edges are fine; so is a
+/// match that spans the whole line.
+fn embedded_match(
+    haystack: &str,
+    needle: &str,
+    anchors: &[Anchor],
+    first_line: usize,
+) -> Option<String> {
+    if needle.is_empty() {
+        return None;
+    }
+    // Walk lines so the report can name a line number and show the served row.
+    let mut line_no = 0usize;
+    for line in haystack.split('\n') {
+        line_no += 1;
+        let mut from = 0usize;
+        while let Some(pos) = line[from..].find(needle) {
+            let start = from + pos;
+            let end = start + needle.len();
+            // A match is glued to a neighbour when the match's own edge character and
+            // the character just outside it are both name characters. That second half
+            // matters: `" foo"` after a name leaves the `f` of `foo` touching nothing,
+            // even though the space before it sits right after the match.
+            let glue_before = is_ident_char(needle.chars().next().unwrap_or(' '))
+                && line[..start].chars().next_back().is_some_and(is_ident_char);
+            let glue_after = is_ident_char(needle.chars().next_back().unwrap_or(' '))
+                && line[end..].chars().next().is_some_and(is_ident_char);
+            // Either edge is enough. `Context` in `AppContext` is glued on the left and
+            // `Context` in `ContextFactory` on the right; both rewrite a name the model
+            // did not quote. Requiring *both* edges (the first cut of this guard) let
+            // every real case through.
+            if glue_before || glue_after {
+                let column = line[..start].chars().count() + 1;
+                let ident = surrounding_ident(line, start, end);
+                let side = if glue_before && glue_after {
+                    "both of its edges touch identifier characters"
+                } else if glue_before {
+                    "its left edge touches an identifier character"
+                } else {
+                    "its right edge touches an identifier character"
+                };
+                // Name the row with its anchor so a retry need not `read` first — the
+                // same courtesy the missing-match error already extends.
+                let served = anchors
+                    .get(line_no - 1)
+                    .map(|a| format!("{}│{}", a.to_str(), line))
+                    .unwrap_or_else(|| line.to_string());
+                return Some(format!(
+                    "the match {needle:?} at line {}, column {column} sits inside the \
+                     identifier {ident:?} ({side}); replacing it would rewrite text the request \
+                     does not name. Quote the whole identifier, or pick a fragment that is \
+                     delimited. row:\n{served}",
+                    first_line + line_no - 1
+                ));
+            }
+            from = end;
+        }
+    }
+    None
+}
+
+/// The longest run of name characters containing `start..end`, for the error message.
+fn surrounding_ident(line: &str, start: usize, end: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    // Byte offsets are not char offsets once the line is non-ASCII; map by counting.
+    let start_char = line[..start].chars().count();
+    let end_char = start_char + line[start..end].chars().count();
+    let mut lo = start_char;
+    while lo > 0 && is_ident_char(chars[lo - 1]) {
+        lo -= 1;
+    }
+    let mut hi = end_char;
+    while hi < chars.len() && is_ident_char(chars[hi]) {
+        hi += 1;
+    }
+    chars[lo..hi].iter().collect()
 }
 
 #[cfg(test)]

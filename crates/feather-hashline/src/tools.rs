@@ -1204,6 +1204,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_partial_replace_hits_an_identifier_the_request_never_named() {
+        // `replace_old` is a plain substring search. The "exactly once" rule counts
+        // occurrences but never looks at what the match is embedded in, so a
+        // one-character-short fragment rewrites bytes the request never named.
+        let dir = tmp("embedded");
+        let f = dir.join("t.ts");
+        std::fs::write(
+            &f,
+            "import { AppContext } from \"./ctx\";\nexport default AppContext;\n",
+        )
+        .unwrap();
+        let store = Arc::new(AnchorStore::new(&dir.join(".feather")));
+        let a = anchor_for(&store, &f, "import {").await;
+        let mut reg = ToolRegistry::new();
+        for t in hashline_tools(store, dir.clone()) {
+            reg.add(t);
+        }
+        let (_, abort) = tokio::sync::watch::channel(false);
+        let out = reg
+            .execute_call(
+                &feather_core::message::ToolCall {
+                    id: "1".into(),
+                    name: "replace".into(),
+                    arguments: serde_json::json!({
+                        "replace_from": a, "replace_to": a,
+                        "replace_old": "Context", "replace_new": "ThemeContext"
+                    }),
+                },
+                abort,
+            )
+            .await;
+        // Today this succeeds on the import line, where `Context` occurs exactly
+        // once — inside `AppContext`. The result is `AppThemeContext`: the import
+        // and the default export now disagree, and the build breaks on a byte the
+        // request never named.
+        assert!(
+            out.is_error,
+            "an embedded match must be refused, not applied: {}",
+            out.text
+        );
+        // The refusal must carry the served row with its anchor, so the retry does not
+        // need a `read`. A bare line number would be a round trip.
+        assert!(
+            out.text.contains(&format!("{a}│import {{ AppContext }}")),
+            "the refusal must show the anchored row: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("E_MATCH_NOT_ISOLATED"),
+            "the code must name the condition: {}",
+            out.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "import { AppContext } from \"./ctx\";\nexport default AppContext;\n",
+            "a refused call must leave the file untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard must not fire on the edits it is not about: a fragment bounded by
+    /// punctuation, and a fragment that spans the whole name.
+    #[tokio::test]
+    async fn a_delimited_partial_replace_still_applies() {
+        let dir = tmp("delimited");
+        let f = dir.join("t.ts");
+        std::fs::write(
+            &f,
+            "import { Context } from \"./ctx\";\nconst Theme = \"Context\";\n",
+        )
+        .unwrap();
+        let store = Arc::new(AnchorStore::new(&dir.join(".feather")));
+        let a = anchor_for(&store, &f, "import {").await;
+        let mut reg = ToolRegistry::new();
+        for t in hashline_tools(store, dir.clone()) {
+            reg.add(t);
+        }
+        let (_, abort) = tokio::sync::watch::channel(false);
+        // `{ Context }` — the braces delimit it, so this is the edit the model means.
+        let out = reg
+            .execute_call(
+                &feather_core::message::ToolCall {
+                    id: "1".into(),
+                    name: "replace".into(),
+                    arguments: serde_json::json!({
+                        "replace_from": a, "replace_to": a,
+                        "replace_old": "{ Context }", "replace_new": "{ ThemeContext }"
+                    }),
+                },
+                abort.clone(),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(std::fs::read_to_string(&f)
+            .unwrap()
+            .contains("{ ThemeContext }"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn both_anchor_spellings_point_at_one_tool() {
         // The whole point of the merge: there is no `replace_within` to pick by
         // mistake, and asking for it must fail as an unknown tool rather than
