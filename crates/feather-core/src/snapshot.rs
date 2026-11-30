@@ -358,7 +358,7 @@ impl SnapshotStore {
                     if message.role == crate::message::Role::User {
                         let text = message.text();
                         if !text.starts_with("<feather-runtime-diagnostic>")
-                            && !text.starts_with("## Conversation summary")
+                            && !crate::compaction::is_compaction_summary(&text)
                         {
                             label = Some(text.chars().take(180).collect::<String>());
                             break;

@@ -14,7 +14,7 @@
 //!   `session.jsonl` files are migrated on open.
 
 use crate::message::{Message, Usage};
-use crate::session_store::{self, RawEntry, SessionMeta, SessionStore};
+use crate::session_store::{self, RawEntry, RawPage, SessionMeta, SessionStore};
 use crate::snapshot::{SnapshotChunks, SnapshotStore};
 use std::path::{Path, PathBuf};
 
@@ -500,6 +500,136 @@ impl Session {
         Ok(entries)
     }
 
+    /// Newest page of the raw audit, *including* rows buffered for the current
+    /// uncommitted turn.
+    ///
+    /// [`SessionStore::raw_page_before`] reads redb directly, and `push` only
+    /// buffers rows in `pending_audit` until `commit_turn`. A frontend that
+    /// rebuilt its transcript from the store mid-turn therefore saw a history
+    /// that stopped at the previous commit and dropped the live turn — the model
+    /// kept working on a context the screen no longer showed.
+    ///
+    /// This mirrors `raw_page_before`'s contract exactly (`before` is the
+    /// exclusive cursor, `entries` ascend by `seq`, `next_before` stops on
+    /// `None`) but sources the newest rows from the buffer first, so a rebuild
+    /// at any point in a run loses nothing.
+    pub fn raw_tail_page(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<RawPage, SessionError> {
+        let limit = limit.clamp(1, crate::session_store::RAW_PAGE_MAX_ROWS);
+        // Buffered rows are contiguous with the store: `push` assigns ids in
+        // order and a commit writes the whole buffer, so the store's row count
+        // is exactly the first buffered seq.
+        // Newest rows first: the buffer always sits *after* every stored row.
+        let mut collected: Vec<RawEntry> = Vec::new();
+        let mut store_older_remain = false;
+        match self.store.as_ref() {
+            Some(store) => {
+                let base = store.raw_len()? as u64;
+                for (offset, (id, timestamp, message)) in self.pending_audit.iter().enumerate() {
+                    let seq = base + offset as u64;
+                    if before.is_some_and(|cut| seq >= cut) {
+                        continue;
+                    }
+                    collected.push(RawEntry {
+                        seq,
+                        id: id.clone(),
+                        timestamp: *timestamp,
+                        message: message.clone(),
+                    });
+                }
+                // Fill the rest of the page from redb, newest-first, stopping at
+                // whatever the buffer already covered.
+                let buffered_floor = collected.first().map(|entry| entry.seq);
+                if collected.len() < limit {
+                    let cursor = match (before, buffered_floor) {
+                        (Some(cut), Some(floor)) => Some(cut.min(floor)),
+                        (Some(cut), None) => Some(cut),
+                        (None, Some(floor)) => Some(floor),
+                        (None, None) => None,
+                    };
+                    let page = store.raw_page_before(cursor, limit, max_bytes)?;
+                    // The store knows whether older rows exist beyond its page.
+                    // That signal must survive: a page that happens to fill
+                    // exactly to `limit` would otherwise report "no history
+                    // left" and strand the reader at the top of the page.
+                    store_older_remain = page.next_before.is_some();
+                    collected.extend(page.entries);
+                }
+            }
+            None => {
+                for (offset, message) in self.messages.iter().enumerate() {
+                    let seq = offset as u64;
+                    if before.is_some_and(|cut| seq >= cut) {
+                        continue;
+                    }
+                    collected.push(RawEntry {
+                        seq,
+                        id: String::new(),
+                        timestamp: message.timestamp,
+                        message: message.clone(),
+                    });
+                }
+            }
+        }
+        // Newest-first, bounded by the same row and byte budget the store uses.
+        // Sizes come from one serialization pass that also produces the total.
+        let mut newest_first: Vec<RawEntry> = collected;
+        newest_first.sort_by_key(|entry| std::cmp::Reverse(entry.seq));
+        let mut bytes = 0usize;
+        let mut entries: Vec<RawEntry> = Vec::new();
+        // Did the row/byte budget stop us short? That is the only correct source
+        // for `next_before`; inferring it from `seq == 0` silently disabled
+        // "load older" whenever the oldest row happened to be seq 0.
+        let mut older_remain = store_older_remain;
+        for entry in newest_first {
+            if entries.len() >= limit {
+                older_remain = true;
+                break;
+            }
+            let stored = serde_json::to_vec(&entry.message).map_or(0, |v| v.len());
+            if !entries.is_empty() && bytes.saturating_add(stored) > max_bytes {
+                older_remain = true;
+                break;
+            }
+            bytes = bytes.saturating_add(stored);
+            entries.push(entry);
+        }
+        let total = match self.store.as_ref() {
+            Some(store) => store.raw_len()? as u64 + self.pending_audit.len() as u64,
+            None => self.messages.len() as u64,
+        };
+        // How many rows sit below the requested cursor. Whatever this page does
+        // not take is exactly the older remainder: a row/byte cutoff and a page
+        // landing precisely on `limit` look identical to the reader, so both must
+        // leave the cursor set.
+        let below = match before {
+            Some(cut) => total.min(cut),
+            None => total,
+        };
+        if (entries.len() as u64) < below {
+            older_remain = true;
+        }
+        // `entries` is newest-first here; the page contract is oldest-first.
+        let next_before = if older_remain {
+            entries.last().map(|entry| entry.seq)
+        } else {
+            None
+        };
+        let mut entries = entries;
+        entries.reverse();
+        Ok(RawPage {
+            before,
+            entries,
+            next_before,
+            total,
+            bytes,
+        })
+    }
+
     pub fn add_usage(&mut self, u: Usage) {
         self.total_usage = add_usage(self.total_usage, u);
     }
@@ -521,7 +651,7 @@ impl Session {
         // summary arrives as a User message but is not something the user asked for.
         let starts_instruction = msg.role == crate::message::Role::User
             && msg.tool_call_id.is_none()
-            && !msg.text().starts_with("## Conversation summary")
+            && !crate::compaction::is_compaction_summary(&msg.text())
             && !msg.text().starts_with("<feather-runtime-diagnostic>");
         if starts_instruction {
             // The snapshot that will describe this instruction is committed at the
@@ -1523,6 +1653,60 @@ mod tests {
             "a successful write must advance the recorded timestamp"
         );
 
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// The tail page must include rows the current turn has only buffered.
+    ///
+    /// `push` keeps a turn's audit rows in `pending_audit` and `commit_turn`
+    /// writes them; a reader that went to the store directly saw a history that
+    /// stopped at the previous commit. A mid-run transcript rebuild then dropped
+    /// the live turn, so the screen disagreed with a model still working on it.
+    #[test]
+    fn raw_tail_page_includes_the_uncommitted_turn() {
+        let h = std::env::temp_dir().join(crate::provider::gen_id("raw-tail-page"));
+        let root = h.join("w");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Session::new(&h, &root).unwrap();
+
+        s.push(Message::user_text("committed prompt")).unwrap();
+        s.commit_turn().unwrap();
+
+        // Buffered only: no commit after these.
+        s.push(Message::user_text("LIVE prompt")).unwrap();
+        s.push(Message::assistant(
+            vec![crate::message::ContentBlock::Text {
+                text: "LIVE answer".into(),
+            }],
+            "synthetic",
+            crate::message::Api::Faux,
+            Usage::default(),
+            crate::message::StopReason::Stop,
+        ))
+        .unwrap();
+
+        let page = s.raw_tail_page(None, 96, 1024 * 1024).unwrap();
+        let texts: Vec<String> = page
+            .entries
+            .iter()
+            .map(|entry| entry.message.text())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["committed prompt", "LIVE prompt", "LIVE answer"],
+            "the page must carry committed rows and the live buffer together"
+        );
+        assert_eq!(page.total, 3);
+        assert!(
+            page.next_before.is_none(),
+            "the whole history fits one page, so the cursor stops"
+        );
+
+        // Rows ascend by seq, contiguous across the store/buffer boundary.
+        let seqs: Vec<u64> = page.entries.iter().map(|entry| entry.seq).collect();
+        assert_eq!(seqs, vec![0, 1, 2]);
+
+        drop(s);
         let _ = std::fs::remove_dir_all(&h);
     }
 }

@@ -1434,7 +1434,7 @@ impl Agent {
         let serialized = compaction::serialize_messages(
             to_summarize.iter().filter(|m| {
                 !(m.role == crate::message::Role::User
-                    && m.text_cow().starts_with("## Conversation summary"))
+                    && compaction::is_compaction_summary(&m.text_cow()))
             }),
             settings.summary_tool_result_budget,
         );
@@ -1443,7 +1443,7 @@ impl Agent {
             .rev()
             .find(|m| {
                 m.role == crate::message::Role::User
-                    && m.text_cow().starts_with("## Conversation summary")
+                    && compaction::is_compaction_summary(&m.text_cow())
             })
             .map(|m| m.text_cow());
         let mut prompt = String::from("Summarize this coding-agent conversation.\n");

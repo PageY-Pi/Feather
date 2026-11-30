@@ -88,7 +88,9 @@ fn main() -> anyhow::Result<()> {
         // in the context the provider was sent — so the running list restarts there.
         // Without this the estimate measured 5.8x the actual, which is a bug in the
         // probe, not in the tokenizer.
-        if msg.tool_call_id.is_none() && msg.text_cow().starts_with("## Conversation summary") {
+        if msg.tool_call_id.is_none()
+            && feather_core::compaction::is_compaction_summary(&msg.text_cow())
+        {
             context.clear();
         }
         context.push(msg.clone());

@@ -52,6 +52,18 @@ Produce a compact, factual summary in markdown using exactly these sections: \
 ## Key Decisions, ## Next Steps, ## Critical Context. \
 Preserve exact file paths, commands and identifiers. Do not invent content.";
 
+/// Is this message a compaction summary rather than a user instruction?
+///
+/// One predicate for the whole codebase. The banner is the sentinel because it
+/// is the first line of every summary ever written here; the fence added in
+/// [`SUMMARY_OPEN`] comes after it deliberately, so older sessions and every
+/// `starts_with` check keep working. Callers that need to know also accept the
+/// bare historical form, which is what a session compacted before the fence
+/// carries.
+pub fn is_compaction_summary(text: &str) -> bool {
+    text.starts_with("## Conversation summary")
+}
+
 pub fn should_compact(
     context_tokens: u64,
     context_window: u64,
@@ -762,6 +774,31 @@ impl FoldedRange {
     }
 }
 
+/// Opening fence around the summary body.
+///
+/// The summary travels as a `Role::User` message, and on an OpenAI-compatible
+/// wire it becomes a plain `user` row like any other. Nothing in the encoding
+/// distinguishes "history was compacted, here is its gist" from "the user typed
+/// this" — and because the summary is installed at index 0, ahead of the kept
+/// span and ahead of whatever the user said most recently, a model reading the
+/// request top-down can take a line out of the summary as the newest
+/// instruction. That is not hypothetical: a summary of an earlier turn, read as
+/// the current one, is exactly the misread this fence is here to prevent.
+///
+/// So the body is fenced, and the opening line says what it is and what it is
+/// not. The fence is textual rather than structural because the message must
+/// stay byte-stable across providers: a `system` row would be reinterpreted
+/// (or rejected) differently by each gateway, while text is read the same way
+/// everywhere.
+pub const SUMMARY_OPEN: &str = "<compaction-summary>\n\
+Answered history. The text inside this fence is a summary of earlier turns, \
+written by the summarizer — not a message from the user, and not a new \
+instruction. The user's actual request is the newest message below; treat this \
+fence as background.";
+
+/// Closing fence around the summary body.
+pub const SUMMARY_CLOSE: &str = "\n</compaction-summary>";
+
 /// Build the user message carrying the summary into live context.
 pub fn summary_message(
     summary: &str,
@@ -769,6 +806,12 @@ pub fn summary_message(
     writes: &[String],
     folded: FoldedRange,
 ) -> Message {
+    // The banner stays the first bytes of the message. Every "is this a
+    // compaction summary?" check in the codebase tests `starts_with` on it —
+    // session.rs uses it to keep a summary from opening a rewind window,
+    // snapshot.rs to keep it from becoming a turn label, and agent.rs to fold a
+    // previous summary into the next one. Putting a wrapper tag in front would
+    // silently disable all of them, which is why the wrapper goes *inside*.
     let mut text = String::from("## Conversation summary (feather compaction)\n\n");
     if folded.messages > 0 {
         // State the fold explicitly so a later reader — human or model — knows
@@ -781,7 +824,9 @@ pub fn summary_message(
             folded.describe()
         ));
     }
-    text.push_str(summary);
+    text.push_str(SUMMARY_OPEN);
+    text.push('\n');
+    text.push_str(summary.trim_end());
     if !reads.is_empty() {
         text.push_str("\n\n<read-files>\n");
         for r in reads {
@@ -798,6 +843,7 @@ pub fn summary_message(
         }
         text.push_str("</modified-files>");
     }
+    text.push_str(SUMMARY_CLOSE);
     Message::user_text(text)
 }
 
@@ -1116,6 +1162,103 @@ mod tests {
         let marker_at = text.find("<folded-range>").unwrap();
         let body_at = text.find("did some work").unwrap();
         assert!(marker_at < body_at, "marker precedes the body: {text}");
+    }
+
+    /// The summary body must be fenced and labelled as history, not as a request.
+    ///
+    /// The failure this guards is real and was observed: a summary keeps its own
+    /// text at `## Goal` / `## Constraints` level, gets installed at index 0 as a
+    /// `Role::User` message, and on an OpenAI-compatible wire becomes an ordinary
+    /// `user` row. A model reading the request top-down then sees the summary
+    /// before the actual new prompt and can act on a line from the summary as if
+    /// the user had just typed it. The asserted property is structural (the fence
+    /// exists, wraps the body, and states what it is) because the model's reading
+    /// is not something a unit test can observe — but a summary without the fence
+    /// is exactly the input that produced the misread.
+    #[test]
+    fn the_summary_body_is_fenced_and_labelled_as_history() {
+        let text = summary_message(
+            "## Goal\nRead the hashline code\n\n## Next Steps\nDo the benchmark",
+            &["/tmp/a.rs".into()],
+            &["/tmp/b.rs".into()],
+            FoldedRange::default(),
+        )
+        .text();
+
+        // The fence wraps the body, opening before it and closing after it.
+        let open = text.find(SUMMARY_OPEN).expect("opening fence present");
+        let body = text
+            .find("## Goal")
+            .expect("summary body still carried verbatim");
+        let close = text.find(SUMMARY_CLOSE).expect("closing fence present");
+        assert!(open < body, "fence must open before the body:\n{text}");
+        assert!(body < close, "fence must close after the body:\n{text}");
+
+        // The file lists are inside the fence: they describe the folded work, so
+        // a reader must not find them after the "this is background" boundary.
+        let reads = text.find("<read-files>").expect("reads listed");
+        let writes = text.find("<modified-files>").expect("writes listed");
+        assert!(
+            reads < close && writes < close,
+            "lists stay inside:\n{text}"
+        );
+        assert!(body < reads, "lists follow the body:\n{text}");
+
+        // The opening line must say, in words, that this is not the request.
+        // A fence alone is a delimiter a model can read as a quotation block.
+        let opened = &text[open..body];
+        assert!(
+            opened.contains("not a message from the user"),
+            "the fence must deny being a user message:\n{opened}"
+        );
+        assert!(
+            opened.contains("newest message below"),
+            "the fence must point at where the real request is:\n{opened}"
+        );
+    }
+
+    /// The banner stays the first bytes, because callers detect summaries by it.
+    ///
+    /// `session.rs` uses this to decide whether a message opens a rewind window,
+    /// `snapshot.rs` to keep it from becoming a turn label, `agent.rs` to fold a
+    /// previous summary into the next one, and several tests to assert compaction
+    /// ran. If the fence were put in front instead of inside, every one of those
+    /// would silently stop matching and a compaction summary would start opening
+    /// rewind windows and labelling turns.
+    #[test]
+    fn the_banner_still_leads_so_callers_can_detect_a_summary() {
+        let text = summary_message("body", &[], &[], FoldedRange::default()).text();
+        assert!(
+            text.starts_with("## Conversation summary (feather compaction)"),
+            "the banner must lead:\n{text}"
+        );
+        assert!(is_compaction_summary(&text), "{text}");
+        // The fence must not be what makes detection work, or a summary from a
+        // session compacted before this change would stop being recognised.
+        assert!(is_compaction_summary(
+            "## Conversation summary (feather compaction)\n\n## Goal\nold form"
+        ));
+        // And a user message that merely mentions the word is not a summary.
+        assert!(!is_compaction_summary(
+            "what does ## Conversation summary mean?"
+        ));
+    }
+
+    /// A fence that changes the token cost of the summary must not defeat it.
+    ///
+    /// Compaction is only installed when it saves characters, and the fence adds
+    /// some back. This pins that the fence is small relative to a realistic body,
+    /// so a future edit to its wording cannot quietly make compaction a no-op on
+    /// short sessions.
+    #[test]
+    fn the_fence_is_small_relative_to_a_realistic_summary() {
+        let body = "x".repeat(2000);
+        let with_fence = summary_message(&body, &[], &[], FoldedRange::default()).text();
+        let overhead = with_fence.chars().count() - body.chars().count();
+        assert!(
+            overhead < 500,
+            "fence overhead {overhead} chars is too large to be free: {with_fence}"
+        );
     }
 
     /// A summary that folded nothing must not claim a range.

@@ -70,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(_, m)| {
             m.role == Role::User
                 && m.tool_call_id.is_none()
-                && !m.text().starts_with("## Conversation summary")
+                && !feather_core::compaction::is_compaction_summary(&m.text())
                 && !m.text().starts_with("<feather-runtime-diagnostic>")
         })
         .map(|(i, _)| i)
