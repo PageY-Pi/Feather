@@ -31,6 +31,7 @@
 use std::time::Instant;
 
 mod cases;
+mod hashline_cases;
 mod probe;
 mod sys;
 
@@ -126,6 +127,8 @@ fn main() {
                     .join(format!("feather-bench-probe-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&scratch);
                 probe::probe(&scratch);
+                probe::hashline_probe();
+                probe::store_probe();
                 let _ = std::fs::remove_dir_all(&scratch);
                 return;
             }

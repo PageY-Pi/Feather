@@ -257,7 +257,10 @@ impl AnchorMap {
         let trailing_newline = content.ends_with('\n');
         let lines: Vec<String> = split_lines(&content);
         let mut rng = AnchorRng::new(seed);
-        let mut used = HashSet::new();
+        // Pre-sized: at 1500 lines the default zero-capacity set rehashes about
+        // eleven times as it grows, and each rehash walks every anchor already
+        // drawn. The final size is known exactly here, so the growth is avoidable.
+        let mut used = HashSet::with_capacity(lines.len());
         let mut anchors = Vec::with_capacity(lines.len());
         for _ in 0..lines.len() {
             let a = draw_fresh_or_err(&mut rng, &used)?;
@@ -288,7 +291,13 @@ impl AnchorMap {
     }
 
     fn reindex(&mut self) {
+        // `clear` keeps the allocation, but a map built by `new` starts at zero
+        // capacity, so the first fill rehashes about eleven times as it grows and
+        // every rehash re-walks the anchors already inserted. The size is known
+        // here, so reserve it once. `reserve` on an already-large table is a
+        // no-op, so an edit that shrinks the file does not reallocate.
         self.by_anchor.clear();
+        self.by_anchor.reserve(self.anchors.len());
         for (i, a) in self.anchors.iter().enumerate() {
             self.by_anchor.insert(*a, i);
         }
@@ -324,7 +333,10 @@ impl AnchorMap {
             return out;
         }
         for i in from..=to {
-            out.push(format!("{}│{}", self.anchors[i].to_str(), self.lines[i]));
+            // One allocation, not two: `to_str()` would build a `String` for
+            // the anchor only to copy it into the row and drop it. `Display` is
+            // already implemented for `Anchor` and writes the same five bytes.
+            out.push(format!("{}│{}", self.anchors[i], self.lines[i]));
         }
         out
     }
@@ -384,6 +396,19 @@ impl AnchorMap {
         self.free.push(a);
     }
 
+    /// The per-line hashes computed when this map was built.
+    ///
+    /// Exposed so a caller validating a persisted record can compare against the
+    /// hashes `new` already computed instead of re-hashing every line. The two
+    /// sets are the same function over the same content, so recomputing is pure
+    /// duplication: measured at 50 ns/line, paid on every file open.
+    ///
+    /// Not a content oracle on its own — a caller that has changed the lines must
+    /// recompute — but `AnchorMap` never mutates `lines` without updating
+    /// `hashes` in the same operation, so within one map they agree by construction.
+    pub fn line_hashes(&self) -> &[u64] {
+        &self.hashes
+    }
     /// Verify a line's recorded hash still matches its content.
     pub fn verify_line(&self, idx: usize) -> bool {
         match (self.lines.get(idx), self.hashes.get(idx)) {
@@ -989,9 +1014,16 @@ impl AnchorMap {
         }
     }
 
-    pub fn adopt_persist(&mut self, rec: PersistRecord) {
+    /// Adopt a persisted anchor table, if it is still valid for these lines.
+    ///
+    /// Returns `true` only when the record was applied. A `false` return means
+    /// the record was rejected as corrupt or stale and the computed mapping
+    /// stands, which tells the caller it must rewrite the record — whereas a
+    /// `true` return means the stored table already describes this file and
+    /// rewriting it would be pure overhead.
+    pub fn adopt_persist(&mut self, rec: PersistRecord) -> bool {
         if rec.anchors.len() != self.lines.len() || rec.hashes.len() != self.lines.len() {
-            return;
+            return false;
         }
         let mut used = HashSet::new();
         let mut anchors = Vec::with_capacity(rec.anchors.len());
@@ -1001,7 +1033,7 @@ impl AnchorMap {
                     used.insert(a);
                     anchors.push(a);
                 }
-                _ => return, // corrupt record: keep computed mapping
+                _ => return false, // corrupt record: keep computed mapping
             }
         }
         let mut free = Vec::new();
@@ -1018,6 +1050,7 @@ impl AnchorMap {
         self.used = used;
         self.rng = AnchorRng::new(rec.seed.max(1));
         self.reindex();
+        true
     }
 }
 

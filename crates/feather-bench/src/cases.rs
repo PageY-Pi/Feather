@@ -96,7 +96,14 @@ pub fn registry() -> Vec<Case> {
             name: "context.page",
             run: context_page,
         },
+        // The hashline suites: hashing, anchor drawing, row serving, the edit
+        // paths and the store round trip. Registered from their own module so
+        // this list stays a table of contents and the split cases keep their
+        // design notes next to their code.
     ]
+    .into_iter()
+    .chain(crate::hashline_cases::registry())
+    .collect()
 }
 
 /// A conversation of `n` messages with realistic shape and size.

@@ -146,6 +146,14 @@ pub struct AnchorStore {
     /// (see `persist_record`), so the error is retained here until the host
     /// drains it instead of panicking inside a tool call.
     persist_error: Mutex<Option<String>>,
+    /// Count of anchor-table writes issued through `persist_record`.
+    ///
+    /// Exists so a test can tell "skipped the redundant write" apart from
+    /// "performed a write that happened to store identical bytes". Those two are
+    /// indistinguishable from the database's contents, and only the first is the
+    /// optimisation: the cost being removed is the redb write transaction, not
+    /// the value it commits.
+    persist_writes: std::sync::atomic::AtomicU64,
 }
 
 impl AnchorStore {
@@ -160,6 +168,7 @@ impl AnchorStore {
             stamps: Mutex::new(HashMap::new()),
             anchor_index: Mutex::new(HashMap::new()),
             persist_error: Mutex::new(None),
+            persist_writes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -352,17 +361,23 @@ impl AnchorStore {
             }
         };
         let key = norm_key(path).display().to_string();
+        // Whether the stored table already describes this file. Adoption is the
+        // only case where it can: the hash check proves every line still hashes
+        // to what the record says, and `adopt_persist` then proves the anchors
+        // parse and are unique. When it succeeds there is nothing new to store,
+        // and rewriting the record costs a redb write transaction per read --
+        // measured at ~1324 ns/line, which is 100% of `hashline.store.warm` and
+        // five times the whole in-memory map build.
+        let mut stored_is_current = false;
         if let Some(store) = store.as_ref() {
             let rec = store.get::<PersistRecord>(&key).map_err(EngineError::Io)?;
             if let Some(rec) = rec {
-                if rec.hashes.len() == map.len()
-                    && rec
-                        .hashes
-                        .iter()
-                        .zip(map.lines.iter())
-                        .all(|(h, l)| *h == feather_core::message::fnv1a(l.as_bytes()))
-                {
-                    map.adopt_persist(rec);
+                // Compare against the hashes `new` already computed. Re-hashing
+                // every line here measured 50 ns/line and validated the identical
+                // bytes: `map.hashes` was produced by the same function over the
+                // same content moments earlier, so recomputing added nothing.
+                if rec.hashes.len() == map.len() && rec.hashes == map.line_hashes() {
+                    stored_is_current = map.adopt_persist(rec);
                 }
             } else {
                 let legacy = self.sidecar_path(path);
@@ -374,19 +389,20 @@ impl AnchorStore {
                     store.put(&key, &rec).map_err(EngineError::Io)?;
                     std::fs::rename(&legacy, legacy.with_extension("json.legacy"))
                         .map_err(|e| EngineError::Io(e.to_string()))?;
-                    if rec.hashes.len() == map.len()
-                        && rec
-                            .hashes
-                            .iter()
-                            .zip(map.lines.iter())
-                            .all(|(h, l)| *h == feather_core::message::fnv1a(l.as_bytes()))
-                    {
+                    // Same reuse as the hot path above: the sidecar's hashes are
+                    // checked against the ones `new` already computed.
+                    if rec.hashes.len() == map.len() && rec.hashes == map.line_hashes() {
+                        // The record was just written from the sidecar, so it is
+                        // current whether or not adoption into the map succeeds.
                         map.adopt_persist(rec);
+                        stored_is_current = true;
                     }
                 }
             }
         }
-        self.persist(&map);
+        if !stored_is_current {
+            self.persist(&map);
+        }
         self.index_map(&map);
         Ok(map)
     }
@@ -736,6 +752,8 @@ impl AnchorStore {
     /// corrupt database) must not abort the process from inside a tool call.
     /// It is recorded as a diagnostic instead.
     fn persist_record(&self, rec: &PersistRecord) {
+        self.persist_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = norm_key(Path::new(&rec.path)).display().to_string();
         if let Err(error) = self.records().and_then(|s| s.put(&key, rec)) {
             // Reported once, not per file: a disk-full or lock-held condition
@@ -764,6 +782,16 @@ impl AnchorStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
+    }
+
+    /// How many anchor-table writes this store has issued.
+    ///
+    /// For tests that need to distinguish a skipped write from a redundant one;
+    /// the counter is process-local and monotonic so a caller compares two
+    /// readings rather than an absolute value.
+    pub fn persist_write_count(&self) -> u64 {
+        self.persist_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Forget a file's mapping (write/rewrite).
@@ -1637,6 +1665,136 @@ mod tests {
             s.read(&f, None, None),
             Err(EngineError::Binary(_))
         ));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A warm rebuild must not rewrite the record it just adopted.
+    ///
+    /// `build_map` ends with `persist`, which is a redb write transaction --
+    /// measured at ~1324 ns/line, the entire cost of `hashline.store.warm` and
+    /// five times the in-memory map build. On the adopt path the stored record
+    /// already describes the file exactly (the hash check proves it), so writing
+    /// it back changes no byte.
+    ///
+    /// The check cannot be "is it fast": that would pass if the write were
+    /// merely cheaper. It asserts the bytes in the database are the SAME BYTES,
+    /// by comparing the stored record before and after a warm build. A rollback
+    /// or a rewrite that produced an equal value would pass, which is correct --
+    /// the property that matters is that the record still describes the file.
+    #[test]
+    fn a_warm_rebuild_does_not_rewrite_the_record() {
+        let h = home("warm-no-rewrite");
+        let f = h.join("code.rs");
+        let body: String = (0..40).map(|i| format!("let line_{i} = {i};\n")).collect();
+        std::fs::write(&f, &body).unwrap();
+
+        let store = AnchorStore::new(&h);
+        let key = norm_key(&f).display().to_string();
+
+        // Cold build writes the record.
+        let cold = store.build_map(&f).expect("cold build");
+        let cold_anchors: Vec<Anchor> = (0..cold.len()).filter_map(|i| cold.anchor_at(i)).collect();
+        let records = store.records().expect("records");
+        let before = records
+            .get::<PersistRecord>(&key)
+            .expect("readable")
+            .expect("record written by the cold build");
+        assert_eq!(
+            before.anchors.len(),
+            cold_anchors.len(),
+            "the cold build must have stored one anchor per line"
+        );
+
+        // The client call below goes through the cache, not `build_map`, so it
+        // has to be invalidated for the warm path to run at all.
+        let writes_before = store.persist_write_count();
+
+        // Warm build: the record already matches, so it must be adopted rather
+        // than recomputed-and-rewritten.
+        store.invalidate(&f);
+        let warm = store.build_map(&f).expect("warm build");
+        let warm_anchors: Vec<Anchor> = (0..warm.len()).filter_map(|i| warm.anchor_at(i)).collect();
+        assert_eq!(
+            warm_anchors, cold_anchors,
+            "a warm build must adopt the stored anchors exactly, not draw new ones"
+        );
+
+        // The load-bearing assertion. Comparing the stored record is not enough:
+        // writing back an identical record produces identical bytes, so the old
+        // unconditional `persist` passed that check while still paying the redb
+        // write transaction. The write COUNT is what separates them.
+        assert_eq!(
+            store.persist_write_count(),
+            writes_before,
+            "a warm build of an unchanged file must not issue a record write"
+        );
+
+        let after = records
+            .get::<PersistRecord>(&key)
+            .expect("readable")
+            .expect("record must still be there after the warm build");
+        assert_eq!(
+            after.anchors, before.anchors,
+            "the warm build must leave the stored anchor table untouched"
+        );
+        assert_eq!(
+            after.hashes, before.hashes,
+            "the warm build must leave the stored hashes untouched"
+        );
+        assert_eq!(
+            after.seed, before.seed,
+            "the seed must survive a warm build"
+        );
+
+        // And the stored table must still verify against the file, so "skipped
+        // the write" cannot be achieved by skipping the work.
+        assert!(warm.verify_line(0) && warm.verify_line(warm.len() - 1));
+
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    /// A changed file must still be re-stored, or the fast path would freeze the
+    /// first mapping forever.
+    ///
+    /// The counterpart to the test above: skipping the write is only correct
+    /// while the stored hashes match. This edits the file behind the store's
+    /// back and asserts the record follows.
+    #[test]
+    fn a_changed_file_replaces_the_record() {
+        let h = home("changed-rewrites");
+        let f = h.join("code.rs");
+        std::fs::write(&f, "alpha\nbeta\ngamma\n").unwrap();
+
+        let store = AnchorStore::new(&h);
+        let key = norm_key(&f).display().to_string();
+        store.build_map(&f).expect("cold build");
+        let records = store.records().expect("records");
+        let before = records
+            .get::<PersistRecord>(&key)
+            .expect("readable")
+            .expect("record written");
+
+        // Rewrite the file with different content of a different length.
+        std::fs::write(&f, "alpha\nBETA CHANGED\nbeta\ngamma\ndelta\n").unwrap();
+        store.invalidate(&f);
+        let rebuilt = store.build_map(&f).expect("rebuild");
+
+        let after = records
+            .get::<PersistRecord>(&key)
+            .expect("readable")
+            .expect("record written");
+        assert_ne!(
+            before.hashes, after.hashes,
+            "a changed file must replace the stored hashes, not keep the stale ones"
+        );
+        assert_eq!(
+            after.hashes.len(),
+            rebuilt.len(),
+            "the stored table must describe every current line"
+        );
+        let all_verify = (0..rebuilt.len()).all(|i| rebuilt.verify_line(i));
+        assert!(all_verify, "every line of the rebuilt map must verify");
+
         let _ = std::fs::remove_dir_all(&h);
     }
 }
