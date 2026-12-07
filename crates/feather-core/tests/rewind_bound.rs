@@ -250,3 +250,59 @@ fn the_rewind_window_survives_a_reopen() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A second handle to the snapshot store must not cost the session its rewind.
+///
+/// The GUI keeps `rewind_choices::Turns` alive for the `/rewind` menu, holding a
+/// `SnapshotStore` clone across the whole session so the menu can label turns
+/// without waiting on the agent's lock. When the horizon is crossed the session
+/// prunes, drops its own handle and calls `compact_file`, which needs a unique
+/// handle — but the clone still holds one, so compaction returns
+/// `TransactionInProgress` and, more importantly, the reopen afterwards fails with
+/// "Database already open. Cannot acquire lock.". The session is then left with
+/// `snapshots = None` for the rest of its life and every later rewind reports
+/// "rewind history is unavailable until this session is reopened".
+///
+/// The clone is not going away — the menu needs it — so the prune path has to
+/// tolerate it instead of forfeiting the session.
+#[test]
+fn a_borrowed_snapshot_handle_does_not_disable_rewind() {
+    let root = temp("borrowed");
+    let mut session = Session::new(&root.join(".feather"), &root).unwrap();
+
+    // A clone survives the whole session, exactly as the `/rewind` menu's does.
+    let borrowed = session.snapshots().expect("durable session").clone();
+
+    // Cross the horizon so pruning (and the compaction that follows) runs.
+    for turn in 1..=15 {
+        session
+            .push(Message::user_text(format!("turn {turn}")))
+            .unwrap();
+        session.commit_turn().unwrap();
+    }
+
+    // The borrowed handle must still read turns: this is the menu working.
+    assert!(
+        borrowed.turn_labels(4).is_ok(),
+        "the menu's handle must keep reading after the session pruned"
+    );
+
+    // And the session itself must not have lost its own store.
+    let store = session
+        .snapshots()
+        .expect("a borrowed handle must not disable rewind for the session");
+    let turns: Vec<u64> = store.list().unwrap().iter().map(|(t, _, _)| *t).collect();
+    assert!(
+        !turns.is_empty(),
+        "rewind must still offer turns: {turns:?}"
+    );
+    assert!(
+        store.load(*turns.last().unwrap()).is_ok(),
+        "and the newest snapshot must still load"
+    );
+
+    drop(store);
+    drop(borrowed);
+    drop(session);
+    let _ = std::fs::remove_dir_all(&root);
+}

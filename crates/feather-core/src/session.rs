@@ -927,21 +927,31 @@ impl Session {
             },
             None => return,
         };
-        // Compaction needs an exclusive handle: this store clone and the
-        // process-wide cache both hold one, so drop ours and clear the cache entry
-        // before compacting, then reopen for the rest of the session.
-        let path = self.snapshots.as_ref().map(|s| s.path().to_path_buf());
-        let Some(path) = path else { return };
-        self.snapshots = None;
+        // Compaction needs a unique handle, so this session drops its own first.
+        // Another clone may still hold one — the GUI's `/rewind` menu keeps a
+        // store for the whole session so it can label turns without the agent
+        // lock — and then compaction reports `TransactionInProgress` and the
+        // reopen below fails with "Database already open. Cannot acquire lock.".
+        // Dropping the store in that case disabled rewind for the rest of the
+        // session ("rewind history is unavailable until this session is
+        // reopened"), which is far worse than a file that stays fat: pruning
+        // has already removed the rows, so only the disk footprint suffers.
+        // Keep the old handle and skip the shrink instead.
+        let previous = self.snapshots.take();
+        let Some(previous) = previous else { return };
+        let path = previous.path().to_path_buf();
         let compacted = crate::snapshot::SnapshotStore::compact_file(&path);
         match crate::snapshot::SnapshotStore::open(path.parent().unwrap_or(&path)) {
             Ok(store) => self.snapshots = Some(store),
             Err(e) => {
-                // Without a store, rewind and resume both stop working — that is
-                // worse than a fat file, so say so rather than continuing quietly.
+                // The reopen failed because a clone still holds the file. The
+                // store we already had is valid — it may even be the same
+                // handle the cache would have returned — so keep using it.
                 self.notes.push(format!(
-                    "rewind history is unavailable until this session is reopened: {e}"
+                    "dropped {pruned} old rewind snapshots but could not reopen the \
+                     snapshot file to shrink it ({e}); rewind still works"
                 ));
+                self.snapshots = Some(previous);
                 return;
             }
         }
