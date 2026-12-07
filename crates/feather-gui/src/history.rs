@@ -39,8 +39,15 @@ impl History {
             // sessions ALWAYS take the raw path, including after compaction.
             return Ok((Self::default(), rows_from_messages(session.messages())));
         };
-        let page = store
-            .raw_page_before(None, PAGE_ROWS, PAGE_BYTES)
+        // Read through the session, not the store: `push` buffers the current
+        // turn's rows in `pending_audit` and only `commit_turn` writes them.
+        // Paging the store directly during an unfinished turn returned a history
+        // that stopped at the previous commit, so a mid-run rebuild silently
+        // dropped the live turn - the "last round's input and output were
+        // swallowed" report. `raw_tail_page` keeps `raw_page_before`'s contract
+        // but includes the buffer.
+        let page = session
+            .raw_tail_page(None, PAGE_ROWS, PAGE_BYTES)
             .map_err(|e| e.to_string())?;
         let messages: Vec<_> = page.entries.into_iter().map(|e| e.message).collect();
         Ok((
@@ -673,6 +680,74 @@ mod tests {
         drop(history);
         drop(a);
         drop(b);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// A lost event stream must rebuild the transcript from the durable audit,
+    /// not from `Session::messages()`.
+    ///
+    /// `Session::messages()` is the *compacted* LLM context: after compaction it
+    /// opens with a summary bubble and is much shorter than the conversation.
+    /// Rebuilding display rows from it replaced the visible history with that
+    /// summary and dropped the newest turns, while the model kept working on the
+    /// real context — the reported "context is lost but the model is still
+    /// right". This pins the source the GUI must read.
+    #[test]
+    fn transcript_rebuild_after_lost_events_reads_the_audit_not_the_compacted_context() {
+        let home = std::env::temp_dir().join(feather_core::provider::gen_id("events-lost-rebuild"));
+        let root = home.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(&home, &root).unwrap();
+        for n in 0..40 {
+            session
+                .push(Message::user_text(format!("original prompt {n}")))
+                .unwrap();
+        }
+        session.commit_turn().unwrap();
+
+        // Compact: the live context collapses to one summary message, while the
+        // raw audit keeps every original row.
+        let summary = feather_core::compaction::summary_message(
+            "PRIVATE SUMMARY",
+            &[],
+            &[],
+            feather_core::compaction::FoldedRange::default(),
+        );
+        session.set_messages_for_compaction(vec![summary]);
+        session.commit_turn().unwrap();
+
+        assert_eq!(
+            session.messages().len(),
+            1,
+            "the live context is one summary"
+        );
+        // The summary is a synthetic rewrite of the live list; it is deliberately
+        // never an audit row, so the audit still holds exactly the originals.
+        assert_eq!(
+            session.raw_entries().unwrap().len(),
+            40,
+            "the audit keeps the originals and does not gain the summary"
+        );
+
+        // The rebuild the GUI performs when the delta stream was lost.
+        let (history, rows) = History::from_session(&session).unwrap();
+
+        assert_eq!(
+            rows.len(),
+            40,
+            "rebuild must surface every audited row, not the compacted context"
+        );
+        assert_eq!(rows[0].text, "original prompt 0");
+        assert_eq!(rows.last().unwrap().text, "original prompt 39");
+        assert!(
+            !rows.iter().any(|row| row.text.contains("PRIVATE SUMMARY")),
+            "the compaction summary must never replace the transcript"
+        );
+        assert!(history.remaining() == 0, "a 41-row session fits one page");
+
+        drop(history);
+        drop(session);
         std::thread::sleep(std::time::Duration::from_millis(50));
         std::fs::remove_dir_all(home).unwrap();
     }

@@ -18,6 +18,7 @@ pub(crate) fn fixture() -> FeatherApp {
         session_dir: "fixture/session".into(),
         rows: Vec::new(),
         history: Default::default(),
+        rebuild_pending: false,
         input: String::new(),
         pending_images: Vec::new(),
         running: false,
@@ -1933,6 +1934,33 @@ fn the_task_tools_carry_a_checklist_mark() {
     assert_eq!(crate::cards::tool_visuals("task_list").0, "Task List");
     // And no task card is left rendering as a bare id.
     assert_ne!(crate::cards::tool_visuals("task_create").1, "{}");
+}
+
+/// Session history is not a file search and not a web call, so it needs a mark
+/// of its own: a magnifier would read as `grep`, a globe as a request.
+#[test]
+fn search_context_reads_as_a_transcript() {
+    let (label, glyph, _) = crate::cards::tool_visuals("search_context");
+    assert_eq!(label, "Search Context");
+    assert_eq!(glyph, "📜");
+    for other in [
+        "read",
+        "write",
+        "replace",
+        "insert",
+        "bash",
+        "anchor_grep",
+        "web_search",
+        "web_fetch",
+        "subagent",
+        "task_list",
+    ] {
+        assert_ne!(
+            crate::cards::tool_visuals(other).1,
+            glyph,
+            "{other} must not share the transcript mark"
+        );
+    }
 }
 
 #[test]

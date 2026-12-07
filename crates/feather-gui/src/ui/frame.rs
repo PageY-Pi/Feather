@@ -121,6 +121,13 @@ impl FeatherApp {
         if self.history.poll(&mut self.rows) {
             cards::release_history_layouts(ctx);
         }
+        // A rebuild requested while the agent was locked is retried once the
+        // prompt finishes and drops its guard. Without this the transcript kept
+        // the truncated rows until the user restarted Feather: the loss handler
+        // ran exactly once, during the run, and could not take the lock.
+        if self.rebuild_pending && !self.running && self.rebuild_transcript_now() {
+            cards::release_history_layouts(ctx);
+        }
         self.proxies.poll();
         if self.exit.is_some() {
             self.shutdown_ui(ctx);

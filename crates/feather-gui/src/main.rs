@@ -209,6 +209,14 @@ struct FeatherApp {
 
     rows: Vec<ChatRow>,
     history: history::History,
+    /// A `EventsLost` rebuild that could not run because the agent was locked.
+    ///
+    /// `drive_prompt` holds `agent.lock()` for the entire prompt, and the
+    /// broadcast ring wraps *during* a run, so the rebuild almost always
+    /// arrives while the lock is held. Abandoning the rebuild there left the
+    /// truncated transcript on screen until a restart; the request is parked
+    /// here instead and retried at the next idle frame.
+    rebuild_pending: bool,
     input: String,
     /// Images staged for the next submit. `alt+v` reads the clipboard into this
     /// list; the composer shows a chip per entry. Kept beside `input` rather than
@@ -372,6 +380,7 @@ impl FeatherApp {
             session_dir,
             rows,
             history: transcript_history,
+            rebuild_pending: false,
             input: String::new(),
             pending_images: Vec::new(),
             running: false,
@@ -1839,19 +1848,35 @@ impl FeatherApp {
                 }
                 UiEvent::EventsLost(n) => {
                     // The delta stream is incomplete, so text and tool rows may be
-                    // missing from what the UI accumulated. The session is always
-                    // authoritative: rebuild the rows from it rather than leaving
-                    // a silently truncated transcript on screen.
-                    if let Some(agent) = self.agent.clone() {
-                        if let Ok(guard) = agent.try_lock() {
-                            self.rows = rows_from_messages(guard.session().messages());
-                        }
+                    // missing from what the UI accumulated. The transcript is
+                    // rebuilt from the durable raw audit, never from
+                    // `Session::messages()`: that list is the *compacted* LLM
+                    // context, so rebuilding from it replaced history with the
+                    // summary bubble and dropped the newest turns on screen while
+                    // the model kept working on the real context. Every other
+                    // rebuild path (`install_agent`, `/rewind`, resume) goes
+                    // through `History::from_session` for the same reason.
+                    // The rebuild is *attempted* now and *retried* at the next
+                    // idle frame, because `drive_prompt` holds `agent.lock()`
+                    // for the whole prompt: the broadcast ring wraps while a run
+                    // is in flight, so the lock is almost always held here. The
+                    // first version abandoned the rebuild in that case and told
+                    // the user it "will refresh at the next turn boundary" —
+                    // nothing ever did, and the truncated transcript stayed on
+                    // screen until Feather was restarted. That is exactly the
+                    // reported symptom: the run reported itself finished, the
+                    // window was idle, and only the last one or two rows before
+                    // the wrap were still visible.
+                    if !self.rebuild_transcript_now() {
+                        self.rebuild_pending = true;
+                        self.egui_ctx
+                            .request_repaint_after(std::time::Duration::from_millis(120));
                     }
                     self.rows.push(ChatRow::new(
                         RowKind::Notice,
                         format!(
                             "The event stream fell behind and {n} updates were dropped; \
-                             the transcript above was rebuilt from the session."
+                             the transcript above was rebuilt from the session audit."
                         ),
                     ));
                 }
@@ -1863,6 +1888,40 @@ impl FeatherApp {
                 break;
             }
         }
+    }
+
+    /// Rebuild the transcript from the durable raw audit, if the agent is free.
+    ///
+    /// Returns `false` when the agent is locked and the caller must retry: a
+    /// busy agent is the *normal* case here, because `drive_prompt` holds the
+    /// lock for the whole prompt while the event ring wraps.
+    ///
+    /// The rebuild reads `History::from_session`, which pages the raw audit
+    /// (including the uncommitted turn's buffered rows) rather than
+    /// `Session::messages()`. It never depends on the delta stream it is
+    /// repairing.
+    fn rebuild_transcript_now(&mut self) -> bool {
+        let Some(agent) = self.agent.clone() else {
+            return true;
+        };
+        let Ok(guard) = agent.try_lock() else {
+            return false;
+        };
+        match history::History::from_session(guard.session()) {
+            Ok((history, rows)) => {
+                self.history = history;
+                self.rows = rows;
+                self.rebuild_pending = false;
+            }
+            Err(error) => {
+                self.rows.push(ChatRow::new(
+                    RowKind::Error,
+                    format!("rebuild transcript: {error}"),
+                ));
+                self.rebuild_pending = false;
+            }
+        }
+        true
     }
 
     fn on_agent_event(&mut self, ev: AgentEvent) {

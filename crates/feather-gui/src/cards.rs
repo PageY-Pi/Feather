@@ -305,6 +305,10 @@ pub fn tool_visuals(name: &str) -> (String, &'static str, egui::Color32) {
         "task_create" => ("Task Create".into(), "☑", TEAL),
         "task_update" => ("Task Update".into(), "☑", TEAL),
         "task_list" | "task_get" => ("Task List".into(), "☑", TEAL),
+        // A transcript, not a file or the network: the tool reads back this
+        // session's own turns, so a scroll says "older pages of this account"
+        // where a magnifier would promise a grep and a globe a request.
+        "search_context" => ("Search Context".into(), "📜", TEAL),
         _ => (display_label(name), "{}", TEAL),
     }
 }

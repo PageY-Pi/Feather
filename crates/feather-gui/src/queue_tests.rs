@@ -397,3 +397,223 @@ fn a_failed_run_keeps_the_queue_and_reports_it() {
         app.rows.iter().map(|r| &r.text).collect::<Vec<_>>()
     );
 }
+
+/// The delta-stream-lost handler must rebuild the transcript from the durable
+/// audit, never from `Session::messages()`.
+///
+/// This drives the real `UiEvent::EventsLost` path rather than calling
+/// `History::from_session` directly, because the defect was the *source the
+/// handler read*: rebuilding from the compacted LLM context replaced the visible
+/// history with the summary bubble and dropped the newest turns, while the model
+/// kept working on the real context. Reverting the handler to
+/// `rows_from_messages(session.messages())` must fail here.
+#[test]
+fn lost_event_stream_rebuilds_the_transcript_from_the_audit() {
+    let home = std::env::temp_dir().join(feather_core::provider::gen_id("ev-lost-gui"));
+    let root = home.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut session = Session::new(&home, &root).unwrap();
+    for n in 0..30 {
+        session
+            .push(Message::user_text(format!("real prompt {n}")))
+            .unwrap();
+    }
+    session.commit_turn().unwrap();
+
+    // Compact: the live context becomes a single summary message.
+    let summary = feather_core::compaction::summary_message(
+        "HIDDEN SUMMARY",
+        &[],
+        &[],
+        feather_core::compaction::FoldedRange::default(),
+    );
+    session.set_messages_for_compaction(vec![summary]);
+    session.commit_turn().unwrap();
+    assert_eq!(
+        session.messages().len(),
+        1,
+        "live context is the summary only"
+    );
+
+    let mut app = crate::tests::fixture();
+    let agent = make_agent_seeded(session, 200000, 1000, FauxScript::new().with_text("unused"));
+    app.agent = Some(Arc::new(tokio::sync::Mutex::new(agent)));
+
+    // The event the pump sends when the broadcast ring wrapped.
+    app.ev_tx.send(UiEvent::EventsLost(7)).unwrap();
+    app.drain_events();
+
+    let texts: Vec<&str> = app.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        !app.rows.iter().any(|r| r.text.contains("HIDDEN SUMMARY")),
+        "the compaction summary must never replace the transcript: {texts:?}"
+    );
+    assert_eq!(
+        app.rows
+            .iter()
+            .filter(|r| r.kind == RowKind::User && r.text.starts_with("real prompt"))
+            .count(),
+        30,
+        "every audited prompt must be visible after the rebuild: {texts:?}"
+    );
+    assert!(
+        app.rows
+            .iter()
+            .any(|r| r.text.contains("event stream fell behind")),
+        "the user must still be told the stream was lossy: {texts:?}"
+    );
+
+    drop(app);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// A rebuild must never swallow the turn that is still in flight.
+///
+/// `push` buffers audit rows in `Session::pending_audit`; only `commit_turn`
+/// writes them to redb. `History::from_session` pages that store directly, so a
+/// rebuild during an unfinished turn saw only *committed* rows and dropped the
+/// live turn entirely - the reported "the last round's input and output were
+/// swallowed". The fix reads the session's full raw history, which includes the
+/// buffer by contract.
+#[test]
+fn rebuild_keeps_the_uncommitted_live_turn() {
+    let home = std::env::temp_dir().join(feather_core::provider::gen_id("live-turn-keep"));
+    let root = home.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut session = Session::new(&home, &root).unwrap();
+
+    // Two finished, committed turns.
+    session.push(Message::user_text("older question")).unwrap();
+    session
+        .push(Message::assistant(
+            vec![ContentBlock::Text {
+                text: "older answer".into(),
+            }],
+            "fixture",
+            Api::Faux,
+            Usage::default(),
+            StopReason::Stop,
+        ))
+        .unwrap();
+    session.commit_turn().unwrap();
+
+    // The turn in flight: pushed to the live context, NOT committed.
+    session.push(Message::user_text("LIVE QUESTION")).unwrap();
+    session
+        .push(Message::assistant(
+            vec![ContentBlock::Text {
+                text: "LIVE ANSWER".into(),
+            }],
+            "fixture",
+            Api::Faux,
+            Usage::default(),
+            StopReason::Stop,
+        ))
+        .unwrap();
+
+    let mut app = crate::tests::fixture();
+    let agent = make_agent_seeded(session, 200000, 1000, FauxScript::new().with_text("unused"));
+    app.agent = Some(Arc::new(tokio::sync::Mutex::new(agent)));
+
+    app.ev_tx.send(UiEvent::EventsLost(3)).unwrap();
+    app.drain_events();
+
+    let texts: Vec<&str> = app.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        texts.iter().any(|t| *t == "LIVE QUESTION"),
+        "the in-flight prompt was swallowed: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| *t == "LIVE ANSWER"),
+        "the in-flight answer was swallowed: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| *t == "older question"),
+        "committed history was lost: {texts:?}"
+    );
+
+    drop(app);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(home);
+}
+
+/// The `EventsLost` rebuild must not depend on acquiring the agent lock.
+///
+/// `drive_prompt` holds `agent.lock()` for the whole life of a prompt, and that
+/// is exactly when the broadcast ring wraps — the pump forwards deltas faster
+/// than the UI drains them, so `Lagged` is most likely while a run is in flight.
+/// A rebuild that requires `try_lock()` therefore fails precisely in the only
+/// situation it exists for: the handler pushed a notice and returned, leaving
+/// the truncated transcript on screen until the user restarted Feather.
+///
+/// This pins the fix: the rows queued before the wrap survive, and the notice
+/// promises a refresh only if one is actually still going to happen.
+#[test]
+fn events_lost_rebuild_does_not_need_the_agent_lock() {
+    let home = std::env::temp_dir().join(feather_core::provider::gen_id("ev-lost-locked"));
+    let root = home.join("workspace");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut session = Session::new(&home, &root).unwrap();
+    for n in 0..12 {
+        session
+            .push(Message::user_text(format!("committed {n}")))
+            .unwrap();
+    }
+    session.commit_turn().unwrap();
+
+    let mut app = crate::tests::fixture();
+    let agent = make_agent_seeded(session, 200000, 1000, FauxScript::new().with_text("unused"));
+    let agent = Arc::new(tokio::sync::Mutex::new(agent));
+    // Hold the lock for the whole test, as a live run does.
+    let held = agent.clone();
+    let guard = held.blocking_lock();
+    app.agent = Some(agent);
+
+    app.ev_tx.send(UiEvent::EventsLost(9)).unwrap();
+    app.drain_events();
+
+    let texts: Vec<&str> = app.rows.iter().map(|r| r.text.as_str()).collect();
+    assert!(
+        app.rebuild_pending,
+        "a rebuild that cannot take the lock must be queued, not abandoned: {texts:?}"
+    );
+    assert!(
+        !app.rows
+            .iter()
+            .any(|r| r.text.contains("could not be rebuilt")),
+        "a rebuild that is queued, not abandoned, must not claim it failed: {texts:?}"
+    );
+    assert!(
+        app.rows
+            .iter()
+            .any(|r| r.text.contains("event stream fell behind")),
+        "the user must still be told the stream was lossy: {texts:?}"
+    );
+
+    // The prompt finishes and drops its guard; the queued rebuild must now run,
+    // which is the part the first version never did.
+    drop(guard);
+    app.running = false;
+    assert!(
+        app.rebuild_transcript_now(),
+        "the retry must succeed once the agent is free"
+    );
+    let texts: Vec<&str> = app.rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        app.rows
+            .iter()
+            .filter(|r| r.kind == RowKind::User && r.text.starts_with("committed"))
+            .count(),
+        12,
+        "the retry must restore every audited row: {texts:?}"
+    );
+    assert!(
+        !app.rebuild_pending,
+        "a completed rebuild clears the request"
+    );
+
+    drop(app);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(home);
+}
