@@ -1661,12 +1661,17 @@ impl Agent {
 
     fn replace_messages(&mut self, msgs: Vec<Message>) {
         self.session.set_messages_for_compaction(msgs);
-        // Compaction rewrites the context, so it must also write a snapshot: without
-        // one, crash-resume loads the pre-compaction snapshot and the folded context
-        // comes back. It is an *instruction* commit for that reason — a bare turn
-        // commit no longer writes a snapshot, which would reintroduce exactly the
-        // staleness this line exists to prevent.
-        if let Err(e) = self.session.commit_instruction() {
+        // Compaction rewrites the context, so it must also write a snapshot at once:
+        // without one, crash-resume loads the pre-compaction snapshot and the folded
+        // context comes back. But it is a *mid-request* rewrite, not the request's
+        // rewind entry: writing it through `commit_instruction` marked the request's
+        // snapshot as done, so the end of the request wrote nothing and `current_turn`
+        // stayed frozen at the fold. Reopening then restored the mid-request context
+        // and every hour of work done after the fold was invisible to the model.
+        // `commit_folded_context` writes the snapshot and moves the pointer without
+        // closing the request, so `commit_instruction` still records its rewind entry
+        // when the request actually ends.
+        if let Err(e) = self.session.commit_folded_context() {
             // a failed snapshot means crash-resume lands BEFORE compaction —
             // never swallow that silently
             let _ = self.events.send(AgentEvent::Notice(format!(

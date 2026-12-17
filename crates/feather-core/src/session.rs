@@ -764,6 +764,54 @@ impl Session {
     pub fn commit_instruction(&mut self) -> Result<u64, SessionError> {
         self.commit_turn_inner(true)
     }
+    /// Make a mid-request context rewrite (compaction) durable without ending
+    /// the request.
+    ///
+    /// The fold has to reach the snapshot store at once: crash-resume reloads
+    /// `current_turn`, and the snapshot before the fold still carries every
+    /// message the summary just replaced. But this is *not* the request's
+    /// rewind entry, and writing it through `commit_instruction` is what broke
+    /// a real session: it marked the request's snapshot as written, so the
+    /// end of the request wrote nothing and `current_turn` stayed frozen at
+    /// the fold. Reopening a day later restored the context as it stood
+    /// mid-request — everything done after the fold was invisible to the
+    /// model. It saw a task list claiming the follow-up chapters were revised,
+    /// no history of that work, and went back to redo a request that had
+    /// already been answered.
+    ///
+    /// So: write the snapshot and move the durable pointer, but record no
+    /// rewind boundary and do not mark the request's snapshot as written.
+    pub fn commit_folded_context(&mut self) -> Result<u64, SessionError> {
+        if self.snapshots.is_none() {
+            return Ok(self.turn);
+        }
+        // Same key rule as an instruction commit: a turn that already produced
+        // round trips owns the current number, otherwise the fold needs the next.
+        let last_instruction_turn = self.instruction_turns.last().copied().unwrap_or(0);
+        let next_turn = if self.turn > last_instruction_turn {
+            self.turn
+        } else {
+            self.turn + 1
+        };
+        self.flush_audit()?;
+        self.write_snapshot(next_turn)?;
+        self.turn = next_turn;
+        Ok(self.turn)
+    }
+    fn write_snapshot(&mut self, next_turn: u64) -> Result<(), SessionError> {
+        // Reuse the chunk keys the previous snapshot already stored for the
+        // unchanged prefix. `message_hashes` is maintained incrementally by
+        // `push`, so this costs one hash comparison per message instead of a
+        // full re-serialization of the conversation.
+        let stored = self.snapshots.as_ref().unwrap().snapshot_reusing(
+            next_turn,
+            &self.messages,
+            &self.message_hashes,
+            &self.snapshot_chunks,
+        )?;
+        self.snapshot_chunks = stored.chunks;
+        Ok(())
+    }
     fn commit_turn_inner(&mut self, ends_instruction: bool) -> Result<u64, SessionError> {
         // An instruction commit does not add a model round trip, so it normally writes
         // its snapshot on the turn the last round trip already advanced to — bumping it
@@ -904,17 +952,7 @@ impl Session {
         // An instruction that never pushed a user message has nothing to rewind to,
         // so `run()` on a bare session cannot manufacture a boundary.
         if ends_instruction && !self.instruction_snapshot_written {
-            // Reuse the chunk keys the previous snapshot already stored for the
-            // unchanged prefix. `message_hashes` is maintained incrementally by
-            // `push`, so this costs one hash comparison per message instead of a
-            // full re-serialization of the conversation.
-            let stored = self.snapshots.as_ref().unwrap().snapshot_reusing(
-                next_turn,
-                &self.messages,
-                &self.message_hashes,
-                &self.snapshot_chunks,
-            )?;
-            self.snapshot_chunks = stored.chunks;
+            self.write_snapshot(next_turn)?;
             // This instruction now has a rewind entry, and it landed on `next_turn`.
             self.instruction_turns.push(next_turn);
             self.instruction_snapshot_written = true;
@@ -1115,9 +1153,12 @@ impl Session {
         }
         self.messages = std::sync::Arc::new(msgs);
         // The context was rewritten, so the durable snapshot no longer describes it.
-        // Marking a snapshot as owed makes the caller's `commit_instruction` write one
-        // even though the instruction that triggered compaction was already committed;
-        // without this, crash-resume would reload the pre-compaction context.
+        // Marking a snapshot as owed means a caller that commits this rewrite through
+        // `commit_instruction` writes the snapshot instead of skipping it because the
+        // instruction that triggered compaction was already committed. The real flow
+        // commits it through `commit_folded_context` (which leaves this flag alone so
+        // the request still records its own rewind entry when it ends); there the flag
+        // is already false because the request's user message set it.
         self.instruction_snapshot_written = false;
         self.refresh_context_metrics();
     }
