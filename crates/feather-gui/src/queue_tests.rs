@@ -617,3 +617,115 @@ fn events_lost_rebuild_does_not_need_the_agent_lock() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     let _ = std::fs::remove_dir_all(home);
 }
+
+/// Reasoning must stay attached to the answer it belongs to even when the turn
+/// emits a tool call.
+///
+/// The reported failure is a "Thoughts" header with an empty body while a run
+/// is live. `ToolStart` clears `streaming` on every assistant row so the tool
+/// card renders below the partial answer; a `ThinkingDelta` that arrives after
+/// that cannot find a streaming row and `ensure_streaming_row` pushes a NEW
+/// empty one. The reasoning then lands on a row the final message never
+/// resolves, and the visible card keeps its header with nothing under it.
+///
+/// The sequence below is what the provider actually sends: reasoning first,
+/// answer text, then a tool call, then more reasoning for the next request.
+#[test]
+fn reasoning_after_a_tool_call_does_not_strand_an_empty_thoughts_row() {
+    use feather_core::agent::AgentEvent;
+    use feather_core::message::{ContentBlock, Message, StopReason, ToolCall};
+
+    let mut app = crate::tests::fixture();
+    let now = app.now();
+    let _ = now;
+
+    app.on_agent_event(AgentEvent::TurnStart(1));
+    // The model thinks first and calls a tool without emitting any answer text:
+    // this is the ordinary shape of a tool-calling turn on a reasoning model.
+    app.on_agent_event(AgentEvent::ThinkingDelta("第一步推理".into()));
+
+    // The model calls a tool: the answer row stops streaming.
+    app.on_agent_event(AgentEvent::ToolStart {
+        call: ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": "chap03.tex" }),
+        },
+    });
+    app.on_agent_event(AgentEvent::ToolEnd {
+        call: ToolCall {
+            id: "call-1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({ "path": "chap03.tex" }),
+        },
+        text: "chapter body".into(),
+        is_error: false,
+        details: None,
+    });
+
+    // Then the next request's reasoning arrives, still before its answer.
+    app.on_agent_event(AgentEvent::ThinkingDelta("第二轮推理".into()));
+    app.on_agent_event(AgentEvent::TextDelta("现在开始改。".into()));
+
+    let thinking_rows: Vec<&str> = app
+        .rows
+        .iter()
+        .filter(|r| r.kind == RowKind::Assistant && !r.thinking.is_empty())
+        .map(|r| r.thinking.as_str())
+        .collect();
+    assert!(
+        !thinking_rows.is_empty(),
+        "reasoning must stay on some assistant row: {:#?}",
+        app.rows
+            .iter()
+            .map(|r| (format!("{:?}", r.kind), r.text.clone(), r.thinking.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    // The reported card: a Thoughts header with no answer text under it. It is
+    // what `ToolStart` leaves behind when it stops the answer row from streaming
+    // before that row ever received any text.
+    let header_only: Vec<(&str, &str)> = app
+        .rows
+        .iter()
+        .filter(|r| {
+            r.kind == RowKind::Assistant && r.text.trim().is_empty() && !r.thinking.is_empty()
+        })
+        .map(|r| (r.text.as_str(), r.thinking.as_str()))
+        .collect();
+    assert!(
+        header_only.is_empty(),
+        "an assistant row with reasoning but no answer text renders a Thoughts \
+         header over nothing; reasoning was stranded on: {header_only:#?}"
+    );
+
+    // The first round's reasoning must not be lost when a later round starts.
+    app.on_agent_event(AgentEvent::AssistantMessage(Message::assistant(
+        vec![
+            ContentBlock::Thinking {
+                text: "第一步推理".into(),
+                signature: None,
+            },
+            ContentBlock::Text {
+                text: "我先看一下结构。".into(),
+            },
+        ],
+        "fixture",
+        Api::Faux,
+        Default::default(),
+        StopReason::ToolUse,
+    )));
+    let all_reasoning: String = app
+        .rows
+        .iter()
+        .map(|r| r.thinking.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    assert!(
+        all_reasoning.contains("第一步推理"),
+        "the first round's reasoning disappeared after the message finalized: \
+         {all_reasoning:?}"
+    );
+
+    drop(app);
+}

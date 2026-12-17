@@ -1955,4 +1955,83 @@ mod tests {
             "settled frames must not re-parse prose lines"
         );
     }
+    /// While thinking streams in, every frame must draw the thinking text.
+    ///
+    /// The reported failure is a "Thoughts" header with blank space under it
+    /// during a live run. The header is drawn unconditionally once
+    /// `row.thinking` is non-empty, so a blank body means the body itself was
+    /// never painted: `streamed_text` split the text into latched pieces plus a
+    /// live tail, and a piece whose galley was not ready is drawn as a measured
+    /// gap rather than text.
+    ///
+    /// This walks the real path: the same `ChatRow` gains deltas and is rendered
+    /// on the same `Context`, exactly as `ThinkingDelta` drives it.
+    #[test]
+    fn streaming_thinking_text_is_painted_on_every_frame() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        let mut row = ChatRow::new(RowKind::Assistant, "");
+        row.streaming = true;
+
+        // Real reasoning streams are long: several kilobytes, which is what
+        // pushes `streamed_text` past its live-tail window and into latched
+        // pieces. The short text above never reaches that path, so this walks the
+        // same frames with a body large enough to seal.
+        let sentence = "我需要先看看第三章的结构再决定怎么改。";
+        let mut deltas: Vec<String> = (0..120).map(|_| sentence.to_string()).collect();
+        deltas.push("最后再确认 3.4 和 3.5。".to_string());
+        let mut painted: Vec<(String, String)> = Vec::new();
+        for delta in deltas {
+            row.thinking.push_str(&delta);
+            let mut output = None;
+            // Two frames: the first allocates and measures, the second must draw.
+            for _ in 0..2 {
+                output = Some(ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 900.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            render_row(ui, &mut row, 0.0, true);
+                        });
+                    },
+                ));
+            }
+            let texts: String = output
+                .unwrap()
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\u{0}");
+            painted.push((texts, row.thinking.clone()));
+        }
+
+        for (i, (texts, expected)) in painted.iter().enumerate() {
+            let visible: String = texts.replace('\u{0}', "");
+            assert!(
+                !visible.trim().is_empty(),
+                "frame {i} painted no text at all while thinking streamed in"
+            );
+            assert!(
+                visible.contains("Thoughts"),
+                "frame {i} lost the thinking header"
+            );
+            assert!(
+                expected.is_empty()
+                    || visible.contains(expected.trim_end())
+                    || visible.contains(expected.split('\n').next().unwrap()),
+                "frame {i} painted {visible:?} which omits the streamed thinking \
+                 {:?}",
+                expected
+            );
+        }
+    }
 }

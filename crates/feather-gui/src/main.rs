@@ -2005,8 +2005,15 @@ impl FeatherApp {
                 self.history.durable_tail_changed();
             }
             AgentEvent::ToolStart { call } => {
+                // Only the answer text that already rendered must stop streaming.
+                // A row holding reasoning but no text yet is *this* turn's
+                // thinking, and the tool card is about to be pushed below it: the
+                // row keeps streaming so the rest of the reasoning lands on it.
+                // Clearing `streaming` here stranded that reasoning on a row with
+                // an empty body, which renders a Thoughts header over nothing —
+                // the blank card reported during a live run on a reasoning model.
                 for row in &mut self.rows {
-                    if row.kind == RowKind::Assistant {
+                    if row.kind == RowKind::Assistant && !row.text.is_empty() {
                         row.streaming = false;
                     }
                 }
