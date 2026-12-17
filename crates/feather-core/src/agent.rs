@@ -1539,6 +1539,21 @@ impl Agent {
         if saved == 0 || after_request_tokens >= before_request_tokens {
             return Ok(0); // oversized/ineffective summary: preserve original context
         }
+        // Record the fold in the audit before installing it. The summary is the
+        // only text saying what was folded away and why the model lost the
+        // earlier work, so it has to be findable (`search_context`) and survive
+        // independent of the snapshot file, which is pruned and compacted. Only
+        // now is it known to be a usable summary: the checks above reject an
+        // empty, errored or tool-calling one.
+        if let Some(summary_msg) = new_msgs.first().cloned() {
+            if let Err(error) = self.session.audit_compaction_summary(summary_msg) {
+                // The fold still has to happen: refusing it would leave the
+                // context over the window, which aborts the run.
+                let _ = self.events.send(AgentEvent::Notice(format!(
+                    "compaction summary not audited: {error}"
+                )));
+            }
+        }
         // replace the whole linear list; raw transcript keeps originals
         self.replace_messages(new_msgs);
         Ok(saved)

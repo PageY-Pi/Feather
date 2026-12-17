@@ -1037,6 +1037,32 @@ impl Session {
         self.refresh_context_metrics();
     }
 
+    /// Record a compaction summary in the durable audit without adding it to the
+    /// linear list.
+    ///
+    /// The summary *is* part of what happened in the session: it is why the model
+    /// forgot the earlier work, and it is the only text that says what was folded
+    /// away. Leaving it out of the audit meant `search_context` could not find it,
+    /// a transcript reader could not explain the gap, and the summary survived a
+    /// restart only through the snapshot — a store that is pruned to a rewind
+    /// horizon and compacted, so the record of the fold could disappear while the
+    /// fold itself stayed in force.
+    ///
+    /// `push` is deliberately not used: it would append to `messages` as well, and
+    /// the live list is installed separately by [`Self::set_messages_for_compaction`]
+    /// (which also runs `repair_tool_pairs`, and whose callers include tests that
+    /// mean "replace the context" rather than "a compaction happened").
+    pub fn audit_compaction_summary(&mut self, summary: Message) -> Result<(), SessionError> {
+        if self.store.is_none() {
+            // In-memory session: the audit exists only as `messages`, and the
+            // summary is installed there by the caller.
+            return Ok(());
+        }
+        self.pending_audit
+            .push((crate::provider::gen_id("e"), summary.timestamp, summary));
+        Ok(())
+    }
+
     /// Repair tool call/result pairing on the live context. Idempotent, and a
     /// no-op that does not touch the messages when they are already valid, so
     /// callers can run it before every request.

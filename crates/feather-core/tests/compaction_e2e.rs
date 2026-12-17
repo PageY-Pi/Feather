@@ -162,6 +162,24 @@ async fn threshold_compaction_rewrites_context() {
             "raw audit lost a seeded message"
         );
     }
+    // The fold itself is audited: without this row nothing durable says why the
+    // context starts with a summary, and `search_context` cannot find it.
+    let audited_summaries: Vec<String> = now_raw
+        .iter()
+        .filter(|m| feather_core::compaction::is_compaction_summary(&m.text()))
+        .map(|m| m.text())
+        .collect();
+    assert_eq!(
+        audited_summaries.len(),
+        1,
+        "exactly one audited summary per compaction, got {}",
+        audited_summaries.len()
+    );
+    assert!(
+        audited_summaries[0].contains("mock summary of the earlier work"),
+        "the audited summary carries the real body: {:?}",
+        &audited_summaries[0][..audited_summaries[0].len().min(200)]
+    );
 
     // --- CompactionDone surfaced
     let mut compacted = false;
