@@ -46,7 +46,10 @@ fn installed(messages: &[Message], summary: &str, keep: u64) -> Vec<Message> {
     };
     // The same two steps `Agent::compact` runs, so this covers the real path.
     let cut = compaction::plan_cut_budget(messages, settings.keep_recent_tokens);
-    let cut = compaction::protect_opening_instruction(messages, cut);
+    // A budget generous enough that the move is affordable: these tests are about the
+    // instruction surviving, not about the budget cutting the rescue short (that has
+    // its own test).
+    let cut = compaction::protect_opening_instruction(messages, cut, u64::MAX);
     let mut kept = compaction::without_thinking(&messages[cut..]);
     compaction::shrink_kept_span(&mut kept, &settings);
     compaction::compacted_context(

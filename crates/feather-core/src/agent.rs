@@ -1401,7 +1401,9 @@ impl Agent {
         }
         let settings = self.config.compaction.clone();
         let before_request_tokens = self.request_input_tokens();
-        let before_chars = compaction::context_characters(self.session.messages());
+        // Counted the same way the request estimate counts it: see
+        // `compaction::request_characters`.
+        let before_chars = compaction::request_characters(self.config.api, self.session.messages());
         let _before_tokens = self.session.context_tokens();
         // Tokens the request spends before the first message (system prompt and
         // tool schemas), and the room messages may occupy before the trigger
@@ -1432,7 +1434,8 @@ impl Agent {
             let budget = room;
             let mut shrunk = self.session.messages().to_vec();
             compaction::shrink_messages_to_tokens(&mut shrunk, budget);
-            let saved = before_chars.saturating_sub(compaction::context_characters(&shrunk));
+            let saved = before_chars
+                .saturating_sub(compaction::request_characters(self.config.api, &shrunk));
             if saved == 0 {
                 return Ok(0); // nothing removable at all; caller reports over-limit
             }
@@ -1440,32 +1443,40 @@ impl Agent {
             return Ok(saved);
         }
         let context = self.session.shared_messages();
-        // Pull the cut back to the instruction that opened the work being summarized.
+        // Keep the instruction that opened the summarized work when the budget affords
+        // it, and carry its text separately when it does not.
         //
-        // The cut is chosen by token budget, and in a long task one request's tool
-        // work is far larger than the keep budget, so the cut lands *after* the
-        // message that opened that work. Everything the user asked for then survives
-        // only as the summarizer's paraphrase, and the summary's `## Next Steps`
-        // becomes the only directive in context — the model continues from the
-        // summary of an earlier turn as if it were the task. That is the reported
-        // failure.
+        // Folding it away leaves the summary's `## Next Steps` as the only directive in
+        // context, so the model continues from a summary of an earlier turn as if it
+        // were the task. Moving the cut back to it drags in every tool result that
+        // followed, though, and in a long task that is the whole conversation: the
+        // rewrite keeps far more than `keep_recent_tokens`, sits near the trigger, and
+        // compacts again a few tool calls later. Measured on a real session, moving the
+        // cut kept 124k tokens against a 20k budget and reported "60 characters saved"
+        // beside a 72k-token drop.
         //
-        // Moving the cut instead of re-appending the message afterwards matters:
-        // `saved` below is `before - after`, and a message that is folded and then
-        // pasted back saves nothing, so the rewrite would be judged ineffective and
-        // discarded — leaving the pre-compaction context, which is the other way this
-        // fix could silently do nothing. Keeping it inside the kept span means the
-        // saving is measured over what was genuinely folded.
-        let cut = compaction::protect_opening_instruction(&context, cut);
-        // Protecting the instruction must never empty the summarized prefix. When the
-        // instruction is the very first message there is nothing to pull back to, and a
-        // cut of 0 means "nothing to compact" — the context would be left as it is while
-        // the caller believed a rewrite happened.
+        // So: afford the move, else carry one message. Either way the instruction is in
+        // the kept span rather than re-appended after the fact — a message that is
+        // folded and then pasted back saves nothing, and `saved` below would mark the
+        // whole rewrite ineffective and discard it.
+        let rescued =
+            compaction::protect_opening_instruction(&context, cut, settings.keep_recent_tokens);
+        let carry_instruction = rescued >= cut;
+        let cut = rescued;
+        // An empty summarized prefix means there is nothing to compact.
         if cut == 0 {
             return Ok(0);
         }
         let mut kept = compaction::without_thinking(&context[cut..]);
         let to_summarize = &context[..cut];
+        // When the cut stayed put, the folded instruction travels as its own message.
+        // Taking it from `to_summarize` (rather than re-deriving it from the live list)
+        // keeps it consistent with what the summary actually folded.
+        if carry_instruction {
+            if let Some(instruction) = compaction::last_user_instruction(to_summarize) {
+                kept.insert(0, instruction.clone());
+            }
+        }
 
         // The one-off demotion is applied at the request itself (below), not
         // here: this function has several early returns between this point and
@@ -1568,7 +1579,7 @@ impl Agent {
         // Safety net only: the cut above already targets the keep budget, so
         // this must stay a no-op in the normal case.
         compaction::shrink_messages_to_tokens(&mut new_msgs, room);
-        let after_chars = compaction::context_characters(&new_msgs);
+        let after_chars = compaction::request_characters(self.config.api, &new_msgs);
         // `new_msgs` is a candidate list that is not installed yet, so the
         // session totals do not describe it: this one estimate has to scan.
         let after_request_tokens = tokenizer::estimate_request_input_tokens(
@@ -1635,7 +1646,14 @@ impl Agent {
             .iter()
             .map(tokenizer::estimate_message_tokens_without_thinking)
             .sum();
-        if protected > 0 && protects_work && protected_kept <= room {
+        // Fitting the *room* is not enough. `room` is what the window can hold before
+        // the trigger, and accepting a span merely for fitting it is what let a rewrite
+        // keep 124k tokens against a 20k keep budget: the context stayed near the
+        // trigger, so compaction fired again a few tool calls later, over and over.
+        // The display-first span is affordable only if it also respects the budget it
+        // exists to enforce, with some slack for the turn it wants kept whole.
+        let within_budget = protected_kept <= settings.keep_recent_tokens.saturating_mul(3);
+        if protected > 0 && protects_work && protected_kept <= room && within_budget {
             return protected;
         }
         budget_cut

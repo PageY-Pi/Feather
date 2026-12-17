@@ -11,7 +11,7 @@
 //!    (`ShrinkInfo`) so later rebuilds stay byte-stable — which keeps the
 //!    prompt-cache prefix stable after the one-time cost.
 
-use crate::message::{ContentBlock, Message, Role};
+use crate::message::{Api, ContentBlock, Message, Role};
 use crate::tokenizer;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -562,11 +562,34 @@ fn plan_cut_with(
             // Display-first default: keep the whole turn containing the newest
             // completed answer. Callers that can measure the remaining room
             // re-cut with [`plan_cut_budget`] when that costs too much.
+            //
+            // The walk is not bounded here on purpose: this branch's job is to keep the
+            // turn readable, and what it can afford is decided below, where the
+            // newest-answer clamp charges the backwards move against the keep budget.
+            // Bounding it here as well would refuse the snap in short conversations the
+            // unit tests pin (e.g. "keep both the latest completed response and current
+            // user span").
             let mut start = idx;
             while start > 0 && messages[start].role != Role::User {
                 start -= 1;
             }
-            start
+            // Refuse a walk that lands on the conversation's first message. This branch
+            // is only reached when nothing after `idx` is a user message, so in a long
+            // tool loop the nearest user message *is* the first one — snapping to it
+            // keeps the entire history, the rewrite folds almost nothing, and compaction
+            // re-fires a few tool calls later. Measured on a real session: cut 0, 124k
+            // tokens kept against a 20k budget, "60 characters saved" beside a 72k-token
+            // drop.
+            //
+            // Short conversations the unit tests pin land on a boundary past zero (e.g.
+            // "keep both the latest completed response and current user span" expects 2),
+            // so they are unaffected — only the "keep everything" case is refused, and
+            // the caller then uses its budget-cut variant.
+            if start == 0 && idx > 0 {
+                idx
+            } else {
+                start
+            }
         } else {
             // Nearest safe boundary at or after the budget point. An assistant
             // message never orphans a tool result: call/result pairs stay whole
@@ -614,9 +637,25 @@ fn plan_cut_with(
         // Cost of the backwards move: everything between the new cut and the old
         // one becomes kept context. Charging it against the keep budget is what
         // distinguishes "keep the recent answer" from "keep the whole session".
+        //
+        // This applies to *both* variants. The display-first branch used to skip the
+        // check entirely (`protect_answer_span || added`), so a `last_answer` early in
+        // a long tool loop pulled the cut back to the conversation's first
+        // instruction and kept everything: the rewrite then folded a single message
+        // and re-fired a few tool calls later. Measured on a real session: cut 766 ->
+        // 1, "60 characters saved" next to a 72k-token drop.
+        //
+        // `keep_recent_tokens` is a budget, and it only means something once it can hold
+        // a message. `plan_cut` callers that pass 1 are asking for the display-first
+        // answer itself ("keep the latest completed turn readable"), not for a budget —
+        // its own tests assert exactly that. So the cost test applies only to real
+        // budgets, and those are the ones where keeping the whole session is a risk.
         let added = clamped < cut
-            && messages[clamped..cut].iter().map(estimate).sum::<u64>() <= keep_recent_tokens;
-        if clamped > 0 && (protect_answer_span || added) {
+            && (keep_recent_tokens <= 1 || {
+                let cost: u64 = messages[clamped..cut].iter().map(estimate).sum();
+                cost <= keep_recent_tokens
+            });
+        if clamped > 0 && added {
             cut = clamped;
         }
     }
@@ -635,6 +674,20 @@ fn plan_cut_with(
         cut -= 1;
     }
     cut
+}
+/// Characters a *request* carries, which is what the saving figure must describe.
+///
+/// [`context_characters`] counts everything stored, including model reasoning. On an
+/// API that does not replay reasoning the request never carries it, and the token
+/// estimate excludes it too — so counting it here makes the two numbers on screen
+/// disagree: folding tens of thousands of tokens of reasoning reported "60 characters
+/// saved" beside a 72k-token drop.
+pub fn request_characters(api: Api, messages: &[Message]) -> usize {
+    if api.sends_reasoning_in_history() {
+        context_characters(messages)
+    } else {
+        context_characters(&without_thinking(messages))
+    }
 }
 
 /// Actual character count of model-context payloads (not UTF-8 bytes). Images
@@ -674,12 +727,39 @@ pub fn shrink_kept_span(messages: &mut [Message], settings: &CompactionSettings)
         turn_of[i] = t;
     }
     let last_turn = t;
+    // How much of the newest turns stays unshrunk.
+    //
+    // `keep_last_turns_unshrunk` alone is not enough: one user request can run dozens
+    // of tool calls and they all belong to a single turn, so the exemption then covers
+    // the whole kept span and no result is ever shrunk. Measured on a real session:
+    // 273 tool results in one turn, all exempt, 124k tokens kept against a 20k budget,
+    // and compaction re-fired every few tool calls while reporting almost no saving.
+    //
+    // The newest results still stay intact — they are what the caller is watching —
+    // but the exemption is capped at what the keep budget can actually afford.
+    let mut exempt_tokens = 0u64;
+    let mut exempt = vec![false; n];
+    for i in (0..n).rev() {
+        if messages[i].role != Role::ToolResult {
+            continue;
+        }
+        if last_turn.saturating_sub(turn_of[i]) >= settings.keep_last_turns_unshrunk {
+            continue;
+        }
+        let cost = tokenizer::estimate_message_tokens_without_thinking(&messages[i]);
+        if exempt_tokens.saturating_add(cost) > settings.keep_recent_tokens {
+            // Budget spent: everything older than this is fair game.
+            break;
+        }
+        exempt_tokens += cost;
+        exempt[i] = true;
+    }
     let mut saved = 0usize;
     for i in 0..n {
         if messages[i].role != Role::ToolResult {
             continue;
         }
-        if last_turn.saturating_sub(turn_of[i]) < settings.keep_last_turns_unshrunk {
+        if exempt[i] {
             continue;
         }
         if messages[i].shrink.is_some() {
@@ -822,7 +902,10 @@ fence as background.";
 /// inside a running task has its opening message in the kept span, so the user's
 /// request is still in context and pulling more history in would only evict the tool
 /// results that span was sized to hold.
-pub fn protect_opening_instruction(messages: &[Message], cut: usize) -> usize {
+///
+/// And only moves when the budget affords it — see the cost check at the end, which is
+/// what stops the rescue from re-inflating the kept span and re-firing compaction.
+pub fn protect_opening_instruction(messages: &[Message], cut: usize, keep_budget: u64) -> usize {
     // `cut == 0` means nothing is being summarized, so there is no instruction to
     // rescue. Anything from 1 up can still be a cut that walked past the message
     // that opened the work.
@@ -838,10 +921,28 @@ pub fn protect_opening_instruction(messages: &[Message], cut: usize) -> usize {
     // `at == 0` is the ordinary long-task shape: the instruction is the very first
     // message and the cut walked past all of its work. Rejecting that case was the
     // bug — it is exactly the one worth moving to zero.
-    messages[..cut]
+    let at = messages[..cut]
         .iter()
         .rposition(|m| m.role == Role::User && m.tool_call_id.is_none())
-        .unwrap_or(cut)
+        .unwrap_or(cut);
+    if at >= cut {
+        return cut;
+    }
+    // Moving the cut drags in every tool result between `at` and `cut`, and in a long
+    // task that is the whole conversation. Accept the move only while the span it
+    // newly keeps is something the keep budget could plausibly hold; beyond that the
+    // caller carries the instruction as a single message instead. Keeping that extra
+    // work is what left a rewrite near the trigger, compacting again a few tool calls
+    // later — measured on a real session: 124k tokens kept against a 20k budget, with
+    // "60 characters saved" reported beside a 72k-token drop.
+    let added: u64 = messages[at..cut]
+        .iter()
+        .map(tokenizer::estimate_message_tokens_without_thinking)
+        .sum();
+    if added > keep_budget {
+        return cut;
+    }
+    at
 }
 
 /// Closing fence around the summary body.
