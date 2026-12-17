@@ -135,6 +135,16 @@ fn paint_row_image(
 ///
 /// `show_thinking` is a global toggle applied once per row, so a virtualized
 /// row revisited later still reflects the current setting.
+/// Whether a reasoning payload is worth rendering at all.
+///
+/// `!text.is_empty()` is not enough: `Message::thinking()` joins several
+/// thinking blocks with `'\n'`, so two empty blocks already produce "\n", and a
+/// provider that streams a whitespace-only `reasoning_content` delta passes the
+/// `t.is_empty()` filter upstream. Either way the card would draw a "Thoughts"
+/// header over nothing — the blank reasoning block users report.
+pub(crate) fn has_visible_reasoning(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && c != '\u{200b}')
+}
 fn render_assistant(ui: &mut egui::Ui, row: &mut ChatRow, now: f64, show_thinking: bool) {
     // Codex-style response surface: one quiet frame, a compact identity
     // row, and deliberate dividers instead of a stack of nested bubbles.
@@ -162,7 +172,7 @@ fn render_assistant(ui: &mut egui::Ui, row: &mut ChatRow, now: f64, show_thinkin
                 }
             });
 
-            if !row.thinking.is_empty() {
+            if has_visible_reasoning(&row.thinking) {
                 ui.add_space(8.0);
                 // Global toggle applies once per row, including virtualized
                 // rows revisited later. Header clicks remain independently usable.
@@ -227,7 +237,7 @@ fn render_assistant(ui: &mut egui::Ui, row: &mut ChatRow, now: f64, show_thinkin
                 }
             }
             if !row.text.is_empty() {
-                if !row.thinking.is_empty() {
+                if has_visible_reasoning(&row.thinking) {
                     ui.add_space(9.0);
                     ui.separator();
                     ui.add_space(8.0);
@@ -2031,6 +2041,52 @@ mod tests {
                 "frame {i} painted {visible:?} which omits the streamed thinking \
                  {:?}",
                 expected
+            );
+        }
+    }
+
+    /// A reasoning block that is only whitespace must not render a Thoughts
+    /// header.
+    ///
+    /// `render_assistant` gates the header on `!row.thinking.is_empty()`, which a
+    /// lone newline or a run of spaces satisfies. `Message::thinking()` joins
+    /// several thinking blocks with `'\n'`, so two empty blocks already produce
+    /// "\n" — non-empty, invisible, and the card shows a "Thoughts" header over
+    /// nothing. The provider only filters `t.is_empty()`, so a whitespace-only
+    /// `reasoning_content` delta reaches the row untouched.
+    #[test]
+    fn a_whitespace_only_reasoning_block_renders_no_thoughts_header() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_theme(&ctx);
+        // Every shape the provider can deliver that carries no visible text.
+        for body in [" ", "\n", "\n\n", "  \n\t ", "\u{200b}"] {
+            let mut row = ChatRow::new(RowKind::Assistant, "answer text");
+            row.thinking = body.to_string();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_row(ui, &mut row, 0.0, true);
+                    });
+                },
+            );
+            let texts: Vec<&str> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !texts.contains(&"Thoughts"),
+                "thinking {body:?} is invisible but still drew a Thoughts header: {texts:?}"
             );
         }
     }
