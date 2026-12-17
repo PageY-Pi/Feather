@@ -567,11 +567,32 @@ impl SnapshotStore {
     /// path; the cache is cleared so a later `open` rebuilds from the compacted
     /// file rather than a stale handle.
     pub fn compact_file(path: &Path) -> Result<bool, SnapshotError> {
-        snapshot_cache()
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // Take the handle out of the cache but keep it alive: if evicting it
+        // simply dropped the last strong reference, redb would release the file
+        // and the open below could take a fresh handle. When a *live* clone
+        // still holds it (the GUI's rewind menu keeps one for the session's
+        // whole life) the eviction merely guarantees the reopen that follows
+        // cannot reuse it — turning a skipped shrink into "Database already
+        // open. Cannot acquire lock." So peek, and only evict once the weak
+        // entry is actually dead.
+        let evicted = snapshot_cache()
             .lock()
             .map_err(|e| SnapshotError::Db(e.to_string()))?
-            // Same key shape `open` inserts: canonical directory + file name.
-            .remove(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+            .remove(&key);
+        // Keep any live handle reachable for the failure path below.
+        let _live = evicted.as_ref().and_then(Weak::upgrade);
+        if _live.is_some() {
+            // Someone still holds the file: put the entry back so a later
+            // `open` reuses it instead of failing on the OS lock, and report the
+            // skip. The rows are already pruned, so only the footprint suffers.
+            if let Ok(mut cache) = snapshot_cache().lock() {
+                if let Some(weak) = evicted {
+                    cache.insert(key, weak);
+                }
+            }
+            return Ok(false);
+        }
         let mut db = crate::database::open(path)?;
         match db.compact() {
             Ok(did) => Ok(did),
