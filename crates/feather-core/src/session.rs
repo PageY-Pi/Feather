@@ -98,6 +98,15 @@ pub struct Session {
     /// identical bytes — one avoidable fsync per turn. This flag records that the
     /// metadata is current, so only a turn that skipped the batch still touches.
     touched_this_turn: bool,
+    /// Whether the snapshot for the instruction now in flight has been written.
+    ///
+    /// A snapshot is what `/rewind` offers, so there must be one per *user
+    /// instruction*, not per model round trip. `commit_turn` runs after every
+    /// assistant message in the tool loop (measured: 2372 turns for 32
+    /// instructions, ~74 each), so writing here made the rewind menu a list of
+    /// AI steps inside one request. Instead the intermediate turns only flush the
+    /// audit trail; the snapshot is written once, when the instruction ends.
+    instruction_snapshot_written: bool,
     /// Cumulative usage across the whole session (incl. compaction calls).
     total_usage: Usage,
     /// Host-side problems the *model* has to know about (skipped checkpoint
@@ -200,6 +209,9 @@ impl Session {
             first_prompt: String::new(),
             pending_audit: Vec::new(),
             touched_this_turn: false,
+            // A fresh session has no instruction in flight, so the first one that
+            // arrives still owes its snapshot.
+            instruction_snapshot_written: true,
             total_usage: Usage::default(),
             runtime_diagnostics: Vec::new(),
             notes: Vec::new(),
@@ -246,6 +258,7 @@ impl Session {
             first_prompt: String::new(),
             pending_audit: Vec::new(),
             touched_this_turn: false,
+            instruction_snapshot_written: true,
             total_usage: Usage::default(),
             runtime_diagnostics: Vec::new(),
             notes: Vec::new(),
@@ -371,6 +384,9 @@ impl Session {
             first_prompt,
             pending_audit: Vec::new(),
             touched_this_turn: false,
+            // A resume lands on a committed instruction boundary, so nothing is owed
+            // until the next prompt arrives.
+            instruction_snapshot_written: true,
             total_usage,
             runtime_diagnostics: Vec::new(),
             notes,
@@ -654,9 +670,11 @@ impl Session {
             && !crate::compaction::is_compaction_summary(&msg.text())
             && !msg.text().starts_with("<feather-runtime-diagnostic>");
         if starts_instruction {
-            // The snapshot that will describe this instruction is committed at the
-            // *end* of the turn it starts, so record the turn it will land on.
-            self.instruction_turns.push(self.turn + 1);
+            // The snapshot describing this instruction is written when the
+            // instruction *ends*, not when it starts — until then the rewind
+            // entry does not exist, so record only that one is owed. The turn it
+            // lands on is recorded by `commit_instruction`.
+            self.instruction_snapshot_written = false;
         }
         if let Some((store, id)) = &self.child_store {
             store
@@ -723,9 +741,49 @@ impl Session {
         Ok(())
     }
     /// Commit the current message list as a snapshot for the given turn and
-    /// bump the turn counter.
+    /// Advance the model round trip and make everything it produced durable.
+    ///
+    /// This runs after every assistant message in the tool loop, so it must stay
+    /// cheap and must not create a rewind entry: an entry per round trip turns the
+    /// `/rewind` menu into a list of AI steps inside one user request. The snapshot
+    /// itself is written by [`Session::commit_instruction`] when the user request
+    /// that owns these turns is finished.
     pub fn commit_turn(&mut self) -> Result<u64, SessionError> {
-        let next_turn = self.turn + 1;
+        self.commit_turn_inner(false)
+    }
+    /// Finish the user request in flight: write its snapshot, then advance.
+    ///
+    /// This is the unit `/rewind` offers. Called once per user instruction instead
+    /// of once per round trip, so a request that took forty tool calls contributes
+    /// one rewind entry rather than forty.
+    ///
+    /// The raw audit is flushed either way — it is the record of what happened, and
+    /// a mid-instruction crash must not lose it. Only the snapshot is deferred,
+    /// because a snapshot of a half-finished instruction is exactly the
+    /// mid-loop rewind target this exists to avoid.
+    pub fn commit_instruction(&mut self) -> Result<u64, SessionError> {
+        self.commit_turn_inner(true)
+    }
+    fn commit_turn_inner(&mut self, ends_instruction: bool) -> Result<u64, SessionError> {
+        // An instruction commit does not add a model round trip, so it normally writes
+        // its snapshot on the turn the last round trip already advanced to — bumping it
+        // again would leave a turn number no request corresponds to.
+        //
+        // The exception is a session that finished an instruction without any round
+        // trip in between (a caller driving `commit_instruction` directly, or a run whose
+        // turns were all folded into one). There the current turn is already the previous
+        // instruction's snapshot key, so writing again would silently overwrite it and
+        // lose a rewind entry. In that case — and only that case — advance.
+        let next_turn = if ends_instruction {
+            let last_instruction_turn = self.instruction_turns.last().copied().unwrap_or(0);
+            if self.turn > last_instruction_turn {
+                self.turn
+            } else {
+                self.turn + 1
+            }
+        } else {
+            self.turn + 1
+        };
         if self.snapshots.is_none() {
             self.turn = next_turn;
             return Ok(self.turn);
@@ -834,17 +892,39 @@ impl Session {
             // turn is already durable by this point.
             let _ = file_snapshots.prune_before(file_floor);
         }
-        // Reuse the chunk keys the previous snapshot already stored for the
-        // unchanged prefix. `message_hashes` is maintained incrementally by
-        // `push`, so this costs one hash comparison per message instead of a
-        // full re-serialization of the conversation on every tool-loop turn.
-        let stored = self.snapshots.as_ref().unwrap().snapshot_reusing(
-            next_turn,
-            &self.messages,
-            &self.message_hashes,
-            &self.snapshot_chunks,
-        )?;
-        self.snapshot_chunks = stored.chunks;
+        // The snapshot is the rewind entry, so it is written only when the user
+        // request ends. A mid-instruction turn still advances `turn` and flushes the
+        // audit above, so nothing in flight is lost — there is simply no rewind
+        // target inside a request the user is still waiting on.
+        //
+        // `turn` still counts round trips even though snapshots are sparse: the file
+        // versions and git checkpoints are keyed by the same counter, and restoring
+        // "the state before instruction N" needs the turn the instruction ended on,
+        // which is recorded in `instruction_turns`.
+        // An instruction that never pushed a user message has nothing to rewind to,
+        // so `run()` on a bare session cannot manufacture a boundary.
+        if ends_instruction && !self.instruction_snapshot_written {
+            // Reuse the chunk keys the previous snapshot already stored for the
+            // unchanged prefix. `message_hashes` is maintained incrementally by
+            // `push`, so this costs one hash comparison per message instead of a
+            // full re-serialization of the conversation.
+            let stored = self.snapshots.as_ref().unwrap().snapshot_reusing(
+                next_turn,
+                &self.messages,
+                &self.message_hashes,
+                &self.snapshot_chunks,
+            )?;
+            self.snapshot_chunks = stored.chunks;
+            // This instruction now has a rewind entry, and it landed on `next_turn`.
+            self.instruction_turns.push(next_turn);
+            self.instruction_snapshot_written = true;
+            if let Some(store) = self.snapshots.as_ref() {
+                if let Err(e) = store.set_instruction_turns(&self.instruction_turns) {
+                    self.notes
+                        .push(format!("rewind window not saved for the next resume ({e})"));
+                }
+            }
+        }
         self.turn = next_turn;
         // `flush_audit` above already carried (modified_ms, first_prompt) in the same
         // transaction as this turn's rows, so the common path needs nothing more.
@@ -1034,6 +1114,11 @@ impl Session {
                 .push(repaired_context_diagnostic(repaired, "compaction"));
         }
         self.messages = std::sync::Arc::new(msgs);
+        // The context was rewritten, so the durable snapshot no longer describes it.
+        // Marking a snapshot as owed makes the caller's `commit_instruction` write one
+        // even though the instruction that triggered compaction was already committed;
+        // without this, crash-resume would reload the pre-compaction context.
+        self.instruction_snapshot_written = false;
         self.refresh_context_metrics();
     }
 
@@ -1312,14 +1397,17 @@ mod tests {
         std::fs::write(cwd.join("a.txt"), "v1").unwrap();
         let mut s = Session::new(&h, &cwd).unwrap();
         s.push(Message::user_text("one")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         // The durable message snapshot is immediately usable...
         assert_eq!(s.turn(), 1);
         assert_eq!(s.messages().len(), 1);
         // ...and a rewind right after still finds the checkpoint, because it
         // drains the queue first.
+        //
+        // Two instructions, so `rewind_to(1)` has a snapshot at turn 1 to land on:
+        // snapshots are per instruction now, not per round trip.
         s.push(Message::user_text("two")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         s.rewind_to(1).unwrap();
         assert_eq!(s.messages().len(), 1);
         assert_eq!(s.messages()[0].text(), "one");
@@ -1400,7 +1488,9 @@ mod tests {
                 true,
             ))
             .unwrap();
-        assert_eq!(session.commit_turn().unwrap(), 1);
+        // The diagnostic must survive a reopen, and reopen reads the snapshot — so
+        // this has to be an instruction commit, not a bare turn.
+        assert_eq!(session.commit_instruction().unwrap(), 1);
         assert!(session
             .messages()
             .last()
@@ -1452,7 +1542,9 @@ mod tests {
             StopReason::Stop,
         ))
         .unwrap();
-        assert_eq!(s.commit_turn().unwrap(), 1);
+        // One instruction = one rewind entry, so the instruction commit is what
+        // `/rewind` will see. `commit_turn` alone no longer writes a snapshot.
+        assert_eq!(s.commit_instruction().unwrap(), 1);
         s.push(Message::user_text("two")).unwrap();
         s.push(Message::assistant(
             vec![ContentBlock::Text { text: "r2".into() }],
@@ -1462,7 +1554,7 @@ mod tests {
             StopReason::Stop,
         ))
         .unwrap();
-        assert_eq!(s.commit_turn().unwrap(), 2);
+        assert_eq!(s.commit_instruction().unwrap(), 2);
         assert_eq!(s.messages().len(), 4);
         // rewind to turn 1
         s.rewind_to(1).unwrap();
@@ -1480,7 +1572,9 @@ mod tests {
         let h = home("ro");
         let mut s = Session::new(&h, Path::new("/tmp")).unwrap();
         s.push(Message::user_text("persist me")).unwrap();
-        s.commit_turn().unwrap();
+        // A durable snapshot has to exist for the resume to land on it, and snapshots
+        // are now written by the instruction commit.
+        s.commit_instruction().unwrap();
         // uncommitted tail (simulated crash)
         s.push(Message::user_text("lost turn")).unwrap();
         let dir = s.dir().to_path_buf();
@@ -1511,14 +1605,14 @@ mod tests {
         for n in 0..40 {
             s.push(Message::user_text(format!("row {n}"))).unwrap();
         }
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         let expected: Vec<String> = s.messages().iter().map(|m| m.text()).collect();
         // The first commit had no hint, so it stored every message.
         assert_eq!(s.snapshot_chunks.bases.len(), 40);
 
         // Appending one message then committing must carry the hint forward.
         s.push(Message::user_text("row 40")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         assert_eq!(s.snapshot_chunks.bases.len(), 41);
 
         // Control: a fresh hint re-stores everything.
@@ -1542,7 +1636,7 @@ mod tests {
         assert_eq!(reused.reused, 41);
 
         // The real path: commit_turn carries the hint from the previous commit.
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         let dir = s.dir().to_path_buf();
         drop(s);
 
@@ -1559,11 +1653,13 @@ mod tests {
         let h = home("rr");
         let mut s = Session::new(&h, Path::new("/tmp")).unwrap();
         s.push(Message::user_text("turn one")).unwrap();
-        s.commit_turn().unwrap();
+        // Each of these is a whole user instruction, so each writes one rewind
+        // entry — `rewind_to(1)` below needs snapshots at turns 1..3 to exist.
+        s.commit_instruction().unwrap();
         s.push(Message::user_text("turn two")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         s.push(Message::user_text("turn three")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         assert_eq!(s.turn(), 3);
 
         // rewind and *do not prompt again* — the durable pointer must win
@@ -1586,9 +1682,9 @@ mod tests {
         let h = home("frk");
         let mut s = Session::new(&h, Path::new("/tmp")).unwrap();
         s.push(Message::user_text("one")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         s.push(Message::user_text("two")).unwrap();
-        s.commit_turn().unwrap();
+        s.commit_instruction().unwrap();
         s.rewind_to(1).unwrap();
 
         let f = s.fork().unwrap();

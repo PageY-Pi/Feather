@@ -341,15 +341,39 @@ impl SnapshotStore {
         Ok(out)
     }
 
-    /// Bounded lightweight rewind labels. Decode only the newest real user
-    /// request in each snapshot, never load whole snapshot message vectors.
+    /// Bounded lightweight rewind labels, one per *user instruction*.
+    ///
+    /// Only snapshots that sit on an instruction boundary are offered. Current
+    /// sessions write a snapshot only when a request ends, so every snapshot already
+    /// qualifies — but a session recorded by a build that snapshotted every round trip
+    /// has dozens of mid-instruction turns, and offering those is exactly the
+    /// too-fine granularity `/rewind` must not show. Filtering through
+    /// `instruction_turns` covers both shapes.
+    ///
+    /// Decode only the newest real user request in each snapshot, never load whole
+    /// snapshot message vectors.
     pub fn turn_labels(&self, limit: usize) -> Result<Vec<(u64, String)>, SnapshotError> {
+        let boundaries: std::collections::BTreeSet<u64> =
+            self.instruction_turns()?.into_iter().collect();
         let tx = self.db.begin_read()?;
         let snaps = tx.open_table(SNAPSHOTS)?;
         let chunks = tx.open_table(CHUNKS)?;
         let mut labels = Vec::new();
-        for entry in snaps.range::<u64>(..)?.rev().take(limit.min(256)) {
+        for entry in snaps.range::<u64>(..)?.rev() {
             let (turn, bytes) = entry?;
+            // A snapshot that is not on an instruction boundary is an AI step inside a
+            // request the user already finished; it is not a rewind target.
+            //
+            // When the store has no boundaries at all, it was written by a build that
+            // did not record them (or by a caller that snapshots directly). Falling back
+            // to every snapshot keeps such a session rewinnable instead of silently
+            // offering an empty menu — coarse is recoverable, empty is not.
+            if !boundaries.is_empty() && !boundaries.contains(&turn.value()) {
+                continue;
+            }
+            if labels.len() >= limit.min(256) {
+                break;
+            }
             let rec: SnapshotRecord = serde_json::from_slice(bytes.value())?;
             let mut label = None;
             for key in rec.chunk_keys.iter().rev() {

@@ -517,7 +517,9 @@ mod tests {
             feather_core::compaction::FoldedRange::default(),
         );
         session.set_messages_for_compaction(vec![summary]);
-        session.commit_turn().unwrap();
+        // Compaction rewrote the context, so this must write a snapshot for
+        // `Session::open` below to reload — `commit_turn` alone no longer does.
+        session.commit_instruction().unwrap();
         let dir = session.dir().to_path_buf();
         drop(session);
         let session = Session::open(&dir, &home).unwrap();

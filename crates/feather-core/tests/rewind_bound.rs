@@ -20,6 +20,78 @@ fn temp(tag: &str) -> PathBuf {
     dir
 }
 
+/// The granularity requirement itself: one user request is one rewind candidate,
+/// no matter how many model round trips it took.
+///
+/// This is the behaviour users see in the `/rewind` menu. Before this was pinned,
+/// every completed round trip wrote a snapshot, so a request that ran forty tool
+/// calls filled the menu with forty AI steps and none of them was "undo my last
+/// message". The two halves of the contract are asserted separately: the round trips
+/// must not create entries, and finishing the request must create exactly one.
+#[test]
+fn a_request_spanning_many_round_trips_offers_one_rewind_candidate() {
+    let root = temp("one-per-request");
+    let mut session = Session::new(&root.join(".feather"), &root).unwrap();
+
+    session
+        .push(Message::user_text("do the whole job"))
+        .unwrap();
+    // Eight round trips inside that one request, each followed by a turn commit —
+    // this is what the tool loop does.
+    for step in 1..=8 {
+        session
+            .push(Message::tool_result(
+                format!("call-{step}"),
+                "bash",
+                format!("result {step}"),
+                false,
+            ))
+            .unwrap();
+        session.commit_turn().unwrap();
+        let store = session.snapshots().expect("durable session");
+        assert_eq!(
+            store.turn_labels(32).unwrap().len(),
+            0,
+            "round trip {step} must not appear as a rewind candidate while the \
+             request is still running"
+        );
+    }
+
+    // Finishing the request is what creates the entry.
+    session.commit_instruction().unwrap();
+    let store = session.snapshots().expect("durable session");
+    let labels = store.turn_labels(32).unwrap();
+    assert_eq!(
+        labels.len(),
+        1,
+        "one finished request must offer exactly one candidate, found {labels:?}"
+    );
+    assert_eq!(labels[0].1, "do the whole job", "labelled by the request");
+
+    // A second request adds one more, not eight.
+    session.push(Message::user_text("and a follow-up")).unwrap();
+    for step in 1..=8 {
+        session
+            .push(Message::tool_result(
+                format!("call2-{step}"),
+                "bash",
+                format!("result2 {step}"),
+                false,
+            ))
+            .unwrap();
+        session.commit_turn().unwrap();
+    }
+    session.commit_instruction().unwrap();
+    let labels = session.snapshots().unwrap().turn_labels(32).unwrap();
+    assert_eq!(
+        labels.len(),
+        2,
+        "two finished requests must offer two candidates, found {labels:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn snapshot_bytes(root: &Path) -> u64 {
     let mut total = 0;
     let sessions = root.join(".feather").join("sessions");
@@ -52,7 +124,7 @@ fn a_long_session_keeps_only_the_recent_rewind_window() {
                 "x".repeat(20_000)
             )))
             .unwrap();
-        session.commit_turn().unwrap();
+        session.commit_instruction().unwrap();
     }
 
     let store = session.snapshots().expect("durable session has snapshots");
@@ -93,7 +165,7 @@ fn after_pruning_the_oldest_surviving_turn_still_rewinds() {
         session
             .push(Message::user_text(format!("turn {turn}")))
             .unwrap();
-        session.commit_turn().unwrap();
+        session.commit_instruction().unwrap();
     }
     let store = session.snapshots().expect("durable session");
     let turns: Vec<u64> = store.list().unwrap().iter().map(|(t, _, _)| *t).collect();
@@ -132,7 +204,9 @@ fn one_instruction_spanning_many_turns_is_not_cut_in_half() {
     let mut session = Session::new(&root.join(".feather"), &root).unwrap();
 
     // Twelve instructions, each spanning five round trips (a prompt plus four
-    // assistant/tool-result pairs) — sixty snapshots in total.
+    // assistant/tool-result pairs). The round trips are history; only the moment each
+    // instruction *ends* is a rewind point, so this produces twelve snapshots, not
+    // sixty. That is the change this test now pins.
     for instruction in 1..=12 {
         session
             .push(Message::user_text(format!("instruction {instruction}")))
@@ -146,23 +220,20 @@ fn one_instruction_spanning_many_turns_is_not_cut_in_half() {
                     false,
                 ))
                 .unwrap();
+            // Mid-instruction: advances the turn, writes no snapshot.
             session.commit_turn().unwrap();
         }
+        // The request is finished, so this is the rewind entry for it.
+        session.commit_instruction().unwrap();
     }
 
     let store = session.snapshots().expect("durable session has snapshots");
     let turns: Vec<u64> = store.list().unwrap().iter().map(|(t, _, _)| *t).collect();
-    // Ten instructions x five turns each = fifty survivable turns.
-    assert!(
-        turns.len() >= 50,
-        "the newest ten instructions span ~50 turns and must be kept, found {}: {turns:?}",
-        turns.len()
-    );
-    // But not all sixty: the first two instructions fell out of the window.
-    assert!(
-        turns.len() < 60,
-        "the window must actually drop the oldest instructions, found {}",
-        turns.len()
+    // One snapshot per instruction, and the window keeps the newest ten.
+    assert_eq!(
+        turns.len(),
+        feather_core::session::REWIND_HORIZON_INSTRUCTIONS,
+        "exactly the newest ten instructions must survive, found {turns:?}"
     );
     // The oldest kept turn must be the *start* of an instruction, not mid-loop:
     // rewinding there is what "undo the ninth-most-recent instruction" means.
@@ -232,7 +303,7 @@ fn the_rewind_window_survives_a_reopen() {
         resumed
             .push(Message::user_text(format!("after resume {step}")))
             .unwrap();
-        resumed.commit_turn().unwrap();
+        resumed.commit_instruction().unwrap();
     }
     let store = resumed.snapshots().expect("durable session");
     let turns: Vec<u64> = store.list().unwrap().iter().map(|(t, _, _)| *t).collect();
@@ -278,7 +349,7 @@ fn a_borrowed_snapshot_handle_does_not_disable_rewind() {
         session
             .push(Message::user_text(format!("turn {turn}")))
             .unwrap();
-        session.commit_turn().unwrap();
+        session.commit_instruction().unwrap();
     }
 
     // The borrowed handle must still read turns: this is the menu working.

@@ -1056,7 +1056,7 @@ impl FeatherApp {
                 let result = (|| {
                     let turn = args
                         .parse::<u64>()
-                        .map_err(|_| "Usage: /rewind <turn>".to_string())?;
+                        .map_err(|_| "Usage: /rewind <request>".to_string())?;
                     let agent = self.agent.as_ref().ok_or("No active session")?;
                     let mut a = agent.try_lock().map_err(|_| "Agent is busy")?;
                     a.session_mut().rewind_to(turn).map_err(|e| e.to_string())?;
@@ -1067,7 +1067,10 @@ impl FeatherApp {
                         self.rewind_turns.invalidate();
                         self.history = history;
                         self.rows = rows;
-                        self.rows.push(ChatRow::new(RowKind::Notice,format!("Rewound LLM context to turn {args}. Original conversation is retained in history.")));
+                        // The numbers in the menu are rewind entries — one per user
+                        // request — so the notice must not call them "turns": `turn`
+                        // also numbers model round trips, a much larger count.
+                        self.rows.push(ChatRow::new(RowKind::Notice,format!("Rewound LLM context to request {args}. Original conversation is retained in history.")));
                     }
                     Err(e) => fail(self, e),
                 }

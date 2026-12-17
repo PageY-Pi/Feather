@@ -244,7 +244,8 @@ fn rewind_menu_can_read_saved_turns_while_agent_is_locked() {
     session
         .push(feather_core::message::Message::user_text("fix the parser"))
         .unwrap();
-    session.commit_turn().unwrap();
+    // A finished user request writes the rewind entry the menu reads.
+    session.commit_instruction().unwrap();
     let mut app = tests::fixture();
     app.home = home.clone();
     app.root = root;
@@ -310,7 +311,7 @@ fn rewind_menu_can_read_saved_turns_while_agent_is_locked() {
     assert!(app
         .rows
         .iter()
-        .any(|r| r.text.contains("Rewound LLM context to turn 1")));
+        .any(|r| r.text.contains("Rewound LLM context to request 1")));
     drop(shared);
     drop(app);
     std::fs::remove_dir_all(home).unwrap();

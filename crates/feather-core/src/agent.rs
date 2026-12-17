@@ -946,6 +946,8 @@ impl Agent {
                         ))?;
                     }
                 }
+                // A round trip, not the end of the request: the loop may still take
+                // steering input right below and continue in the same instruction.
                 self.commit_turn()?;
                 let _ = self.events.send(AgentEvent::TurnEnd(turns));
                 if !self.is_aborted() {
@@ -1046,6 +1048,7 @@ impl Agent {
                     index += 1;
                 }
             }
+            // Mid-instruction: tool results exist, so another request follows.
             self.commit_turn()?;
             if !self.is_aborted() {
                 for message in self.queue.take(true) {
@@ -1059,6 +1062,19 @@ impl Agent {
             // tool results exist → another model request is required; loop
         }
 
+        // The user request is finished: every turn it produced is already durable,
+        // so this writes the one snapshot `/rewind` will offer for it. Doing it here
+        // rather than per turn is what makes a rewind entry a user request instead of
+        // an AI step. An aborted run still commits — the work that did happen is real
+        // and the user needs a way back to it.
+        //
+        // A failure is reported, not fatal: the turns are already durable and losing
+        // a rewind target must not turn a finished answer into an error.
+        if let Err(e) = self.session.commit_instruction() {
+            let _ = self.events.send(AgentEvent::Notice(format!(
+                "rewind entry for this request was not written: {e}"
+            )));
+        }
         let result = RunResult {
             stop_reason: stop,
             turns,
@@ -1601,8 +1617,12 @@ impl Agent {
 
     fn replace_messages(&mut self, msgs: Vec<Message>) {
         self.session.set_messages_for_compaction(msgs);
-        // commit a snapshot so rewind/compaction interplay stays consistent
-        if let Err(e) = self.commit_turn() {
+        // Compaction rewrites the context, so it must also write a snapshot: without
+        // one, crash-resume loads the pre-compaction snapshot and the folded context
+        // comes back. It is an *instruction* commit for that reason — a bare turn
+        // commit no longer writes a snapshot, which would reintroduce exactly the
+        // staleness this line exists to prevent.
+        if let Err(e) = self.session.commit_instruction() {
             // a failed snapshot means crash-resume lands BEFORE compaction —
             // never swallow that silently
             let _ = self.events.send(AgentEvent::Notice(format!(

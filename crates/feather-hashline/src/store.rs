@@ -1463,13 +1463,13 @@ mod tests {
         let store =
             AnchorStore::new(&session.dir().join("anchors")).with_snapshots(session.dir(), &cwd);
         session.push(Message::user_text("baseline")).unwrap();
-        session.commit_turn().unwrap();
+        session.commit_instruction().unwrap();
         store.read(&external, None, None).unwrap();
         let anchor = store.build_map(&external).unwrap().anchor_at(0).unwrap();
         store.replace(&external, anchor, anchor, "after").unwrap();
         store.write(&created, "created").unwrap();
         session.push(Message::user_text("external edit")).unwrap();
-        session.commit_turn().unwrap();
+        session.commit_instruction().unwrap();
         session.rewind_to(1).unwrap();
         assert_eq!(std::fs::read_to_string(&external).unwrap(), "before\n");
         assert!(!created.exists());

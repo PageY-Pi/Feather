@@ -47,7 +47,8 @@ fn rewind_restores_context_and_keeps_transcript_and_files() {
         feather_core::message::Usage::default(),
         feather_core::message::StopReason::ToolUse,
     ));
-    s.commit_turn().unwrap();
+    // A finished user request, so this writes the rewind entry for turn 1.
+    s.commit_instruction().unwrap();
     // turn 2: follow-up
     // turn 2: follow-up writes generated.txt
     let _ = s.push(Message::user_text("now create generated.txt"));
@@ -65,7 +66,7 @@ fn rewind_restores_context_and_keeps_transcript_and_files() {
         feather_core::message::Usage::default(),
         feather_core::message::StopReason::ToolUse,
     ));
-    let turn2 = s.commit_turn().unwrap();
+    let turn2 = s.commit_instruction().unwrap();
     assert_eq!(turn2, 2);
     assert_eq!(s.messages().len(), 4);
 
@@ -100,7 +101,7 @@ fn rewind_restores_context_and_keeps_transcript_and_files() {
 
     // …and the session keeps working after a rewind: commit turn 3
     let _ = s.push(Message::user_text("continue"));
-    s.commit_turn().unwrap();
+    s.commit_instruction().unwrap();
     assert_eq!(s.turn(), 2);
 
     let _ = std::fs::remove_dir_all(&home);
@@ -113,7 +114,7 @@ fn rewind_to_unknown_turn_is_an_error_not_a_corruption() {
     let cwd = temp("cwd2");
     let mut s = Session::new(&home, &cwd).unwrap();
     let _ = s.push(Message::user_text("hi"));
-    s.commit_turn().unwrap();
+    s.commit_instruction().unwrap();
     assert!(s.rewind_to(99).is_err());
     // state untouched
     assert_eq!(s.turn(), 1);
@@ -128,11 +129,11 @@ fn reopen_after_rewind_without_a_new_prompt_restores_current() {
     let cwd = temp("cwd-rewind");
     let mut s = Session::new(&home, &cwd).unwrap();
     s.push(Message::user_text("one")).unwrap();
-    s.commit_turn().unwrap();
+    s.commit_instruction().unwrap();
     s.push(Message::user_text("two")).unwrap();
-    s.commit_turn().unwrap();
+    s.commit_instruction().unwrap();
     s.push(Message::user_text("three")).unwrap();
-    s.commit_turn().unwrap();
+    s.commit_instruction().unwrap();
     s.rewind_to(1).unwrap();
     let dir = s.dir().to_path_buf();
     drop(s);
