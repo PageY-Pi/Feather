@@ -1477,7 +1477,19 @@ where
                             let result = match agent.compact("manual").await {
                                 Ok(_) => {
                                     let after = feather_core::tokenizer::estimate_context_tokens(agent.session().messages());
-                                    let summary = agent.session().messages().first().map(Message::text).unwrap_or_default();
+                                    // The summary is the first message that *is* one. Taking
+                                    // `first()` was right only while the summary was always at
+                                    // index 0; compaction now re-inserts the folded-away user
+                                    // instruction right after it, so index 0 could be the
+                                    // user's own text and this field would report the wrong
+                                    // thing to every frontend.
+                                    let summary = agent
+                                        .session()
+                                        .messages()
+                                        .iter()
+                                        .find(|m| feather_core::compaction::is_compaction_summary(&m.text()))
+                                        .map(Message::text)
+                                        .unwrap_or_default();
                                     Ok(json!({"summary":summary,"tokensBefore":before,"estimatedTokensAfter":after}))
                                 }
                                 Err(e) => Err(e.to_string()),

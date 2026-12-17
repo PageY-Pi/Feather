@@ -1440,6 +1440,30 @@ impl Agent {
             return Ok(saved);
         }
         let context = self.session.shared_messages();
+        // Pull the cut back to the instruction that opened the work being summarized.
+        //
+        // The cut is chosen by token budget, and in a long task one request's tool
+        // work is far larger than the keep budget, so the cut lands *after* the
+        // message that opened that work. Everything the user asked for then survives
+        // only as the summarizer's paraphrase, and the summary's `## Next Steps`
+        // becomes the only directive in context — the model continues from the
+        // summary of an earlier turn as if it were the task. That is the reported
+        // failure.
+        //
+        // Moving the cut instead of re-appending the message afterwards matters:
+        // `saved` below is `before - after`, and a message that is folded and then
+        // pasted back saves nothing, so the rewrite would be judged ineffective and
+        // discarded — leaving the pre-compaction context, which is the other way this
+        // fix could silently do nothing. Keeping it inside the kept span means the
+        // saving is measured over what was genuinely folded.
+        let cut = compaction::protect_opening_instruction(&context, cut);
+        // Protecting the instruction must never empty the summarized prefix. When the
+        // instruction is the very first message there is nothing to pull back to, and a
+        // cut of 0 means "nothing to compact" — the context would be left as it is while
+        // the caller believed a rewrite happened.
+        if cut == 0 {
+            return Ok(0);
+        }
         let mut kept = compaction::without_thinking(&context[cut..]);
         let to_summarize = &context[..cut];
 
@@ -1534,11 +1558,13 @@ impl Agent {
             from_ms: to_summarize.first().map(|m| m.timestamp).unwrap_or(0),
             to_ms: to_summarize.last().map(|m| m.timestamp).unwrap_or(0),
         };
+        // The instruction that opened the work is now inside `kept` (see the cut above),
+        // so nothing is re-inserted here: folding it and pasting it back would save
+        // nothing and the rewrite would be discarded as ineffective.
         drop(context); // release old immutable history before installing new context
         shrink_kept_span(&mut kept, &settings);
-        let mut new_msgs = vec![summary_message(&summary, &reads, &writes, folded)];
-
-        new_msgs.extend(kept);
+        let mut new_msgs =
+            compaction::compacted_context(summary_message(&summary, &reads, &writes, folded), kept);
         // Safety net only: the cut above already targets the keep budget, so
         // this must stay a no-op in the normal case.
         compaction::shrink_messages_to_tokens(&mut new_msgs, room);

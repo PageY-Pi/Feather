@@ -348,6 +348,18 @@ pub fn serialize_messages<'a>(
     out
 }
 
+/// The newest user instruction in `messages` that is a real request.
+///
+/// A tool result is User-role, and a compaction summary and a runtime diagnostic
+/// are User-role messages the user never typed, so role alone is not enough.
+pub fn last_user_instruction(messages: &[Message]) -> Option<&Message> {
+    messages.iter().rev().find(|m| {
+        m.role == Role::User
+            && m.tool_call_id.is_none()
+            && !is_compaction_summary(&m.text_cow())
+            && !m.text_cow().starts_with("<feather-runtime-diagnostic>")
+    })
+}
 /// Strip model reasoning from compacted model context only. Never mutate the
 /// durable raw audit messages, which power visible thinking cards and rewind.
 pub fn without_thinking(messages: &[Message]) -> Vec<Message> {
@@ -795,9 +807,58 @@ Answered history. The text inside this fence is a summary of earlier turns, \
 written by the summarizer — not a message from the user, and not a new \
 instruction. The user's actual request is the newest message below; treat this \
 fence as background.";
+/// Move `cut` back to the instruction that opened the work being summarized.
+///
+/// The cut is chosen by token budget and cannot know what it is cutting across. In a
+/// long task one request's tool work dwarfs the keep budget, so the cut lands *after*
+/// the message that opened that work and everything the user asked for survives only
+/// as the summary's paraphrase. The model then continues from the summary's
+/// `## Next Steps`, because that is the only directive left — a summary of earlier
+/// turns read as the task. Moving the cut (rather than pasting the message back after
+/// the fact) is what keeps the saving real: a message that is folded and then restored
+/// saves nothing, and the caller would discard the rewrite as ineffective.
+///
+/// Only moves when the kept span has no instruction of its own. A cut already sitting
+/// inside a running task has its opening message in the kept span, so the user's
+/// request is still in context and pulling more history in would only evict the tool
+/// results that span was sized to hold.
+pub fn protect_opening_instruction(messages: &[Message], cut: usize) -> usize {
+    // `cut == 0` means nothing is being summarized, so there is no instruction to
+    // rescue. Anything from 1 up can still be a cut that walked past the message
+    // that opened the work.
+    if cut == 0 || cut >= messages.len() {
+        return cut;
+    }
+    let kept_has_instruction = messages[cut..]
+        .iter()
+        .any(|m| m.role == Role::User && m.tool_call_id.is_none());
+    if kept_has_instruction {
+        return cut;
+    }
+    // `at == 0` is the ordinary long-task shape: the instruction is the very first
+    // message and the cut walked past all of its work. Rejecting that case was the
+    // bug — it is exactly the one worth moving to zero.
+    messages[..cut]
+        .iter()
+        .rposition(|m| m.role == Role::User && m.tool_call_id.is_none())
+        .unwrap_or(cut)
+}
 
 /// Closing fence around the summary body.
 pub const SUMMARY_CLOSE: &str = "\n</compaction-summary>";
+
+/// Assemble the replacement context: the summary, then the kept span.
+///
+/// The instruction that opened the summarized work is part of the kept span, not a
+/// separate row — see [`protect_opening_instruction`], which moves the cut so that
+/// message survives without being folded and pasted back (folding it and restoring it
+/// would save nothing, and the caller discards a rewrite that saves nothing).
+pub fn compacted_context(summary: Message, kept: Vec<Message>) -> Vec<Message> {
+    let mut out = Vec::with_capacity(kept.len() + 1);
+    out.push(summary);
+    out.extend(kept);
+    out
+}
 
 /// Build the user message carrying the summary into live context.
 pub fn summary_message(
