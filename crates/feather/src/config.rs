@@ -283,7 +283,33 @@ impl Settings {
         ] {
             patch["compaction"][camel] = patch["compaction"][snake].clone();
         }
-        crate::config_store::update(&feather_home(), "settings", |v| {
+        self.save_to(&feather_home())
+    }
+
+    /// Write to an explicit home. Tests, and any caller that already resolved the home,
+    /// must use this: `save` writes to `feather_home()` — the real user configuration —
+    /// even when the caller is working against a temporary home.
+    pub fn save_to(&self, home: &std::path::Path) -> std::io::Result<()> {
+        let mut patch = serde_json::to_value(self).map_err(std::io::Error::other)?;
+        patch["defaultModel"] = serde_json::json!(self.model);
+        patch["defaultProvider"] = serde_json::json!(self.provider);
+        patch["defaultThinkingLevel"] = serde_json::json!(self.default_thinking_level);
+        patch["modelThinkingLevels"] = serde_json::json!(self.model_thinking_levels);
+        patch["autoResumeLatest"] = serde_json::json!(self.auto_resume_latest);
+        patch["maxTokens"] = serde_json::json!(self.max_tokens);
+        patch["contextWindow"] = serde_json::json!(self.context_window);
+        patch["baseUrl"] = serde_json::json!(self.base_url);
+        for (snake, camel) in [
+            ("reserve_tokens", "reserveTokens"),
+            ("keep_recent_tokens", "keepRecentTokens"),
+            ("summary_tool_result_budget", "summaryToolResultBudget"),
+            ("kept_tool_result_budget", "keptToolResultBudget"),
+            ("shrink_kept", "shrinkKept"),
+            ("keep_last_turns_unshrunk", "keepLastTurnsUnshrunk"),
+        ] {
+            patch["compaction"][camel] = patch["compaction"][snake].clone();
+        }
+        crate::config_store::update(home, "settings", |v| {
             *v = crate::preferences::deep_merge_objects(v, &patch);
         })
     }

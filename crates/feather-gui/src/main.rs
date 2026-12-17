@@ -1848,6 +1848,14 @@ impl FeatherApp {
                     // A discovered model list is cached in config.redb and the
                     // resolved catalog is rebuilt from it on the next read.
                     self.catalog = models::load();
+                    // The refresh runs on a worker thread and may have moved the
+                    // selection off a model the provider no longer serves. Reloading
+                    // the settings is what makes the picker and the send path agree —
+                    // without it the window would keep showing (and sending) the old
+                    // id until the next restart.
+                    let reloaded = Settings::load();
+                    self.settings.model = reloaded.model;
+                    self.settings.provider = reloaded.provider;
                 }
                 UiEvent::EventsLost(n) => {
                     // The delta stream is incomplete, so text and tool rows may be

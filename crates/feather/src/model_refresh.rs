@@ -463,16 +463,74 @@ pub fn refresh_if_stale(home: &std::path::Path, force: bool) -> Vec<&'static str
 /// Startup entry point: refresh in the background so a slow or offline provider
 /// never delays the first frame. `on_change` runs on the worker thread after a
 /// successful refresh so the caller can drop its catalog copy.
+///
+/// This refreshes on **every** launch rather than only when the cache is older than
+/// [`MAX_AGE_SECS`]. A cached list is a snapshot of whatever the provider served up to
+/// twelve hours ago, so a model the user disabled in the provider's console kept showing
+/// up in the picker until the cache happened to expire — indistinguishable, from the
+/// user's side, from Feather simply not syncing. A request per launch is cheap next to
+/// offering models the provider no longer serves.
+///
+/// A failed refresh is still harmless: [`discover`] returns `None` and the cache is left
+/// untouched, so an offline launch keeps the last known list.
 pub fn spawn_startup_refresh(home: std::path::PathBuf, on_change: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
-        if !refresh_if_stale(&home, false).is_empty() {
-            on_change();
+        if refresh_if_stale(&home, true).is_empty() {
+            return;
         }
+        // The new list may not contain the model the user had selected. Reseat it
+        // before `on_change` rebuilds anything, or the UI would rebuild around a model
+        // that no longer exists and every request would fail.
+        reseat_selected_model(&home);
+        on_change();
     });
 }
 
 /// Force a refresh now, ignoring the cache age. Used by an explicit user action
 /// and tests; blocking, so it must run off the UI thread.
+/// Make sure the selected model still exists after a refresh replaced a provider's
+/// list, and fall back to the provider's first model when it does not.
+///
+/// A refresh now replaces the discovered list wholesale, so a model the provider
+/// stopped serving disappears from the picker. Keeping the selection would leave every
+/// request pointed at an id the provider rejects — the failure is silent at startup and
+/// only shows up as a failed turn. Returning `true` means the selection changed and the
+/// caller should rebuild whatever it holds.
+pub fn reseat_selected_model(home: &std::path::Path) -> bool {
+    let mut settings =
+        crate::config::Settings::load_for(&std::env::current_dir().unwrap_or_default(), home);
+    let Some(catalog) = models::load_for(home) else {
+        return false;
+    };
+    // A model id may carry its provider (`opencode-go/glm-5.4`) or not. Resolve the
+    // provider the same way the send path does, then check the model still exists
+    // inside it.
+    let (provider, model_id) = match settings.model.split_once('/') {
+        Some((provider, id)) => (provider.to_string(), id.to_string()),
+        None => (settings.provider.clone(), settings.model.clone()),
+    };
+    let exists = catalog
+        .providers
+        .get(&provider)
+        .is_some_and(|p| p.models.iter().any(|m| m.id == model_id));
+    if exists {
+        return false;
+    }
+    // Fall back inside the same provider first: switching provider as well would be a
+    // much bigger surprise than losing one model.
+    let fallback = catalog
+        .providers
+        .get(&provider)
+        .and_then(|p| p.models.first().map(|m| m.id.clone()));
+    let Some(fallback) = fallback else {
+        // The provider itself is gone; leave the selection alone rather than guessing.
+        return false;
+    };
+    settings.model = fallback;
+    settings.provider = provider;
+    settings.save_to(home).is_ok()
+}
+
 pub fn refresh_now(home: &std::path::Path) -> Vec<&'static str> {
     refresh_if_stale(home, true)
 }
@@ -606,6 +664,82 @@ mod tests {
         )
         .unwrap();
         home
+    }
+
+    /// A home whose `models` document defines one custom (non-managed) provider, so
+    /// the test controls the model list instead of depending on the bundled catalog.
+    fn custom_home(provider: &str, ids: &[&str]) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(feather_core::provider::gen_id("model-refresh"));
+        std::fs::create_dir_all(&home).unwrap();
+        let models: Vec<serde_json::Value> =
+            ids.iter().map(|id| json!({"id": id, "name": id})).collect();
+        crate::config_store::update(&home, "models", |v| {
+            *v = json!({"providers": {provider: {
+                "baseUrl": "https://example.invalid/v1",
+                "api": "openai-completions",
+                "models": models,
+            }}});
+        })
+        .unwrap();
+        home
+    }
+
+    /// A model the provider stopped serving must not stay selected: the picker would
+    /// show it, and every request would be rejected by the provider.
+    #[test]
+    fn a_disabled_model_falls_back_to_one_the_provider_still_serves() {
+        let home = custom_home("acme", &["alpha", "beta"]);
+        let mut settings = crate::config::Settings::from_value(json!({}));
+        settings.provider = "acme".into();
+        settings.model = "beta".into();
+        settings.save_to(&home).unwrap();
+
+        // The provider drops `beta`.
+        crate::config_store::update(&home, "models", |v| {
+            v["providers"]["acme"]["models"] = json!([{"id": "alpha", "name": "alpha"}]);
+        })
+        .unwrap();
+        models::invalidate_catalog();
+
+        assert!(
+            reseat_selected_model(&home),
+            "the selection must move off a model that is gone"
+        );
+        let after = crate::config::Settings::load_for(&home, &home);
+        assert_eq!(after.model, "alpha", "fell back inside the same provider");
+        assert_eq!(after.provider, "acme");
+    }
+
+    /// A selection that still exists must be left exactly as it is.
+    #[test]
+    fn a_live_model_is_not_disturbed() {
+        let home = custom_home("acme", &["alpha", "beta"]);
+        let mut settings = crate::config::Settings::from_value(json!({}));
+        settings.provider = "acme".into();
+        settings.model = "beta".into();
+        settings.save_to(&home).unwrap();
+
+        assert!(!reseat_selected_model(&home), "nothing to do");
+        assert_eq!(
+            crate::config::Settings::load_for(&home, &home).model,
+            "beta"
+        );
+    }
+
+    /// `provider/model` selections are supported, and the provider half must be
+    /// honoured: checking only the bare id would match a different provider's model.
+    #[test]
+    fn a_qualified_selection_falls_back_within_its_own_provider() {
+        let home = custom_home("acme", &["alpha"]);
+        let mut settings = crate::config::Settings::from_value(json!({}));
+        settings.provider = "acme".into();
+        settings.model = "acme/gone".into();
+        settings.save_to(&home).unwrap();
+
+        assert!(reseat_selected_model(&home));
+        let after = crate::config::Settings::load_for(&home, &home);
+        assert_eq!(after.model, "alpha");
+        assert_eq!(after.provider, "acme");
     }
 
     #[test]
