@@ -2800,6 +2800,17 @@ impl App {
                     row.elapsed = Some(0.0);
                     self.rows.push(row);
                 }
+                if matches!(
+                    call.name.as_str(),
+                    "task_create"
+                        | "task_update"
+                        | "task_list"
+                        | "TaskCreate"
+                        | "TaskUpdate"
+                        | "TaskList"
+                ) {
+                    self.todos_dirty = true;
+                }
                 self.history.durable_tail_changed();
                 self.touch_rows();
             }
