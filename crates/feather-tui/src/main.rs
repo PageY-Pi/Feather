@@ -1,4 +1,5 @@
 mod app;
+mod bench;
 mod commands;
 mod dialogs;
 mod editor;
@@ -28,6 +29,7 @@ struct Args {
     session: Option<PathBuf>,
     prompt: Option<String>,
     timeout_secs: u64,
+    bench: bool,
 }
 
 fn parse_args() -> Args {
@@ -36,6 +38,7 @@ fn parse_args() -> Args {
         session: None,
         prompt: None,
         timeout_secs: 180,
+        bench: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -68,9 +71,12 @@ fn parse_args() -> Args {
                     args.timeout_secs = v;
                 }
             }
+            "--bench" => {
+                args.bench = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "feather-tui {}\n\nUSAGE:\n    feather-tui [OPTIONS]\n\nOPTIONS:\n    --session DIR       Resume the session stored in DIR\n    --snapshot [WxH]    Render one frame to stdout as ANSI and exit (default 120x36)\n    --prompt TEXT       Submit TEXT as a prompt (pair with --snapshot for a headless run)\n    --timeout SECS      Max wait for a headless prompt run (default 180)\n    -h, --help          Show this help",
+                    "feather-tui {}\n\nUSAGE:\n    feather-tui [OPTIONS]\n\nOPTIONS:\n    --session DIR       Resume the session stored in DIR\n    --snapshot [WxH]    Render one frame to stdout as ANSI and exit (default 120x36)\n    --prompt TEXT       Submit TEXT as a prompt (pair with --snapshot for a headless run)\n    --timeout SECS      Max wait for a headless prompt run (default 180)\n    --bench             Run the transcript/render benchmark and exit\n    -h, --help          Show this help",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -86,6 +92,14 @@ fn parse_args() -> Args {
 
 fn main() -> anyhow::Result<()> {
     let args = parse_args();
+    if args.bench {
+        let report = bench::run(20);
+        let (full, cached) = bench::streaming(20);
+        println!("{}", report.to_string());
+        println!("streaming full rebuild   {:.3} ms/frame", full);
+        println!("streaming cached update  {:.3} ms/frame", cached);
+        return Ok(());
+    }
     if args.snapshot.is_some() || args.prompt.is_some() {
         let (width, height) = args.snapshot.unwrap_or((120, 36));
         let mut app = app::App::new()?;

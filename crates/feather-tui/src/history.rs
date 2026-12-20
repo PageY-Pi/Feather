@@ -8,7 +8,7 @@
 use feather::{config::Settings, wiring};
 use feather_core::{
     message::Message,
-    session_catalog::{self, SessionInfo},
+    session_catalog::SessionInfo,
     session_store::{RawPage, SessionStore},
     Agent, AgentEvent, Session,
 };
@@ -43,10 +43,6 @@ pub fn relative_time(modified_ms: u128, now_ms: u128) -> String {
     } else {
         format!("{}d ago", secs / 86_400)
     }
-}
-
-pub fn list_sessions(home: &Path, cwd: &Path) -> Vec<SessionInfo> {
-    session_catalog::list_sessions(home, cwd).unwrap_or_default()
 }
 
 /// Title for a session as opencode shows it: first prompt, else session id tail.
@@ -144,11 +140,6 @@ impl History {
     pub fn loading(&self) -> bool {
         self.pending.is_some() || self.tail_pending.is_some()
     }
-
-    pub fn paged(&self) -> bool {
-        self.tail_before.is_some()
-    }
-
     pub fn durable_tail_changed(&mut self) {
         self.tail_refresh_ready = true;
     }
@@ -159,10 +150,76 @@ impl History {
         self.tail_refresh_ready = true;
     }
 
-    pub fn has_pending_refresh(&self) -> bool {
-        self.tail_refresh_ready
+    /// Rebase the live tail onto the newest bounded redb page, once the user
+    /// sits at the bottom and the live rows grew past the row/byte budget.
+    /// Port of the GUI's `bound_live_tail` without the egui repaint (the TUI
+    /// UI loop polls every frame instead).
+    pub fn bound_live_tail(
+        &mut self,
+        rows: &mut Vec<crate::types::ChatRow>,
+        at_bottom: bool,
+    ) -> bool {
+        if !at_bottom
+            || !self.tail_refresh_ready
+            || self.pending.is_some()
+            || self.tail_pending.is_some()
+        {
+            return false;
+        }
+        if rows.iter().any(|r| r.streaming) && self.committed_before.is_none() {
+            return false;
+        }
+        if let Some(key) = self.committed_key {
+            if !rows.iter().any(|r| r.ui_key == key) {
+                return false;
+            }
+        }
+        // `rows.len() <= 256 && bytes <= ...` short-circuits, so when the page
+        // is already longer than the row budget the byte total cannot change
+        // the outcome — skip measuring it.
+        if rows.len() <= 256 {
+            let bytes: usize = rows
+                .iter()
+                .map(|r| {
+                    r.text.len()
+                        + r.thinking.len()
+                        + r.tool_args.len()
+                        + r.tool_output.as_ref().map_or(0, String::len)
+                })
+                .sum();
+            if bytes <= 2 * PAGE_BYTES {
+                return false;
+            }
+        }
+        let Some(store) = self.store.clone() else {
+            return false;
+        };
+        let Some(last) = self
+            .committed_key
+            .and_then(|key| rows.iter().find(|r| r.ui_key == key))
+            .or_else(|| {
+                if self.committed_before.is_none() {
+                    rows.last()
+                } else {
+                    None
+                }
+            })
+        else {
+            return false;
+        };
+        let key = last.ui_key;
+        let (tx, rx) = mpsc::channel();
+        self.tail_pending = Some((key, rx));
+        let before = self.committed_before;
+        std::thread::spawn(move || {
+            let page = store
+                .raw_page_before(before, PAGE_ROWS, PAGE_BYTES)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(page);
+        });
+        self.poll(rows);
+        true
     }
-
     /// Evict fully older pages above the viewport; returns rows removed.
     pub fn evict_above(
         &mut self,
@@ -204,53 +261,6 @@ impl History {
         rows.retain(|row| !keys.contains(&row.ui_key));
         before_len - rows.len()
     }
-
-    /// Refresh the durable tail page once a run's rows are committed. Called
-    /// at idle; must not be called while a streaming row is still live and
-    /// nothing has been committed yet (the GUI's guard).
-    pub fn refresh_idle(&mut self, rows: &mut Vec<crate::types::ChatRow>) -> bool {
-        if !self.tail_refresh_ready || self.pending.is_some() || self.tail_pending.is_some() {
-            return false;
-        }
-        if rows.iter().any(|r| r.streaming) && self.committed_before.is_none() {
-            return false;
-        }
-        if let Some(key) = self.committed_key {
-            if !rows.iter().any(|r| r.ui_key == key) {
-                return false;
-            }
-        }
-        let Some(store) = self.store.clone() else {
-            self.tail_refresh_ready = false;
-            return false;
-        };
-        let Some(last) = self
-            .committed_key
-            .and_then(|key| rows.iter().find(|r| r.ui_key == key))
-            .or_else(|| {
-                if self.committed_before.is_none() {
-                    rows.last()
-                } else {
-                    None
-                }
-            })
-        else {
-            return false;
-        };
-        let key = last.ui_key;
-        let (tx, rx) = mpsc::channel();
-        self.tail_pending = Some((key, rx));
-        let before = self.committed_before;
-        std::thread::spawn(move || {
-            let page = store
-                .raw_page_before(before, PAGE_ROWS, PAGE_BYTES)
-                .map_err(|e| e.to_string());
-            let _ = tx.send(page);
-        });
-        self.poll(rows);
-        true
-    }
-
     fn poll_tail(&mut self, rows: &mut Vec<crate::types::ChatRow>) -> bool {
         let Some((key, rx)) = &self.tail_pending else {
             return false;
@@ -486,11 +496,6 @@ pub fn build_agent(
             .map_err(anyhow::Error::from)
     }
 }
-
-pub fn user_message_json_preview(message: &Message) -> String {
-    message.text()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +526,183 @@ mod tests {
             ..info
         };
         assert!(session_title(&info).starts_with("Session "));
+    }
+
+    // -- durable transcript paging (ports of the feather-gui history tests) --
+
+    fn poll_until_idle(history: &mut History, rows: &mut Vec<crate::types::ChatRow>) {
+        let started = std::time::Instant::now();
+        while history.loading() {
+            history.poll(rows);
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn live_tail_offload_committed_prefix_preserves_current_stream_and_cursor() {
+        let home =
+            std::env::temp_dir().join(feather_core::provider::gen_id("tui-live-stream-bound"));
+        let root = home.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(&home, &root).unwrap();
+        for n in 0..400 {
+            session
+                .push(Message::user_text(format!("durable {n}")))
+                .unwrap();
+        }
+        // The pager reads committed rows from redb, so the turn must commit.
+        session.commit_turn().unwrap();
+        let (mut history, _) = History::from_session(&session).unwrap();
+        let mut rows = crate::types::rows_from_messages(&session.messages());
+        // 400 rows is past the 256-row budget, so the byte scan is skipped.
+        history.committed(400, &rows);
+        let mut stream =
+            crate::types::ChatRow::new(crate::types::RowKind::Assistant, "CURRENT LIVE TEXT");
+        stream.streaming = true;
+        let key = stream.ui_key;
+        rows.push(stream);
+        assert!(history.bound_live_tail(&mut rows, true));
+        poll_until_idle(&mut history, &mut rows);
+        assert_eq!(rows.len(), PAGE_ROWS + 1);
+        assert_eq!(rows.last().unwrap().ui_key, key);
+        assert!(rows.last().unwrap().streaming);
+        assert_eq!(rows[0].text, "durable 304");
+        drop(history);
+        drop(session);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn continuing_live_dialog_rebases_to_bounded_redb_tail_and_reloads_originals() {
+        let home = std::env::temp_dir().join(feather_core::provider::gen_id("tui-live-tail-bound"));
+        let root = home.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(&home, &root).unwrap();
+        let (mut history, mut rows) = History::from_session(&session).unwrap();
+        for n in 0..400 {
+            let message = Message::user_text(format!("live request {n}"));
+            session.push(message.clone()).unwrap();
+            rows.extend(crate::types::rows_from_messages(&[message]));
+        }
+        session.commit_turn().unwrap();
+        history.durable_tail_changed();
+        assert!(history.bound_live_tail(&mut rows, true));
+        poll_until_idle(&mut history, &mut rows);
+        assert_eq!(rows.len(), PAGE_ROWS);
+        assert_eq!(rows[0].text, "live request 304");
+        assert!(history.remaining() > 0);
+        while history.remaining() > 0 {
+            history.request_older();
+            poll_until_idle(&mut history, &mut rows);
+        }
+        assert_eq!(rows.len(), 400);
+        assert_eq!(rows[0].text, "live request 0");
+        drop(history);
+        drop(session);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn bound_live_tail_requires_sitting_at_bottom() {
+        let home =
+            std::env::temp_dir().join(feather_core::provider::gen_id("tui-live-tail-at-bottom"));
+        let root = home.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(&home, &root).unwrap();
+        for n in 0..300 {
+            session
+                .push(Message::user_text(format!("durable {n}")))
+                .unwrap();
+        }
+        session.commit_turn().unwrap();
+        let (mut history, mut rows) = History::from_session(&session).unwrap();
+        history.durable_tail_changed();
+        assert!(!history.bound_live_tail(&mut rows, false));
+        assert!(!history.loading());
+        // With no committed cursor a streaming row blocks the offload too.
+        let mut stream =
+            crate::types::ChatRow::new(crate::types::RowKind::Assistant, "CURRENT LIVE TEXT");
+        stream.streaming = true;
+        rows.push(stream);
+        assert!(!history.bound_live_tail(&mut rows, true));
+        assert!(!history.loading());
+        drop(history);
+        drop(session);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn evict_above_keeps_two_page_buffer_until_bottom() {
+        let mut rows: Vec<_> = (0..20)
+            .map(|n| crate::types::ChatRow::new(crate::types::RowKind::User, format!("buffer {n}")))
+            .collect();
+        let groups: Vec<LoadedPage> = rows
+            .chunks(5)
+            .take(3)
+            .enumerate()
+            .map(|(i, chunk)| LoadedPage {
+                before: Some(((i + 1) * 5) as u64),
+                keys: chunk.iter().map(|row| row.ui_key).collect(),
+            })
+            .collect();
+        let tail_key = rows[15].ui_key;
+        let mut history = History {
+            store: None,
+            before: None,
+            tail_before: Some(15),
+            loaded: std::collections::VecDeque::from(groups),
+            pending: None,
+            tail_pending: None,
+            committed_before: None,
+            committed_key: None,
+            tail_refresh_ready: false,
+            error: None,
+        };
+        assert_eq!(history.evict_above(&mut rows, Some(tail_key), false), 5);
+        assert_eq!(rows.len(), 15);
+        assert_eq!(rows[0].text, "buffer 5");
+        assert_eq!(history.remaining(), 5);
+        assert_eq!(history.evict_above(&mut rows, None, true), 10);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0].text, "buffer 15");
+        assert_eq!(history.remaining(), 15);
+    }
+
+    #[test]
+    fn evicting_loaded_pages_restores_cursor_and_reloads_exact_sequence() {
+        let home = std::env::temp_dir().join(feather_core::provider::gen_id("tui-history-evict"));
+        let root = home.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut session = Session::new(&home, &root).unwrap();
+        for n in 0..250 {
+            session
+                .push(Message::user_text(format!("evict prompt {n}")))
+                .unwrap();
+        }
+        // The pager reads committed rows from redb.
+        session.commit_turn().unwrap();
+        let (mut history, mut rows) = History::from_session(&session).unwrap();
+        while history.remaining() > 0 {
+            history.request_older();
+            poll_until_idle(&mut history, &mut rows);
+        }
+        assert_eq!(rows.len(), 250);
+        assert_eq!(history.remaining(), 0);
+        assert_eq!(history.evict_above(&mut rows, None, true), 154);
+        assert_eq!(rows.len(), PAGE_ROWS);
+        assert_eq!(rows[0].text, "evict prompt 154");
+        assert!(history.remaining() > 0);
+        while history.remaining() > 0 {
+            history.request_older();
+            poll_until_idle(&mut history, &mut rows);
+        }
+        assert_eq!(rows.len(), 250);
+        for (n, row) in rows.iter().enumerate() {
+            assert_eq!(row.text, format!("evict prompt {n}"));
+        }
+        drop(history);
+        drop(session);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

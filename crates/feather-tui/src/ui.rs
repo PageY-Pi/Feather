@@ -5,7 +5,7 @@
 //! Wrapping happens at build time so transcripts can be measured, scrolled and
 //! tested without a terminal.
 
-use crate::theme::{Rgba, Theme};
+use crate::theme::Rgba;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -29,11 +29,6 @@ impl Span {
             ..Default::default()
         }
     }
-
-    pub fn fg(text: impl Into<String>, fg: Rgba) -> Self {
-        Span::new(text).with_fg(fg)
-    }
-
     pub fn with_fg(mut self, fg: Rgba) -> Self {
         self.fg = Some(fg);
         self
@@ -106,28 +101,6 @@ pub fn fill(buf: &mut Buffer, area: Rect, bg: Rgba) {
         return;
     }
     let style = Style::default().bg(rgba_to_color(bg));
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            if let Some(cell) = buf.cell_mut((x, y)) {
-                cell.set_char(' ');
-                cell.set_style(style);
-            }
-        }
-    }
-}
-
-/// Fill a rect with a style (fg and bg), spaces only.
-pub fn fill_style(buf: &mut Buffer, area: Rect, fg: Option<Rgba>, bg: Option<Rgba>) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let mut style = Style::default();
-    if let Some(f) = fg {
-        style = style.fg(rgba_to_color(f));
-    }
-    if let Some(b) = bg {
-        style = style.bg(rgba_to_color(b));
-    }
     for y in area.top()..area.bottom() {
         for x in area.left()..area.right() {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -399,19 +372,10 @@ pub fn pad_right(text: &str, width: usize) -> String {
     }
 }
 
-/// A blank line.
-pub fn empty_line() -> Line {
-    vec![Span::new("")]
-}
-
-/// Convenience: fetch the default base background of the dark theme.
-pub fn base(theme: &Theme) -> (Rgba, Rgba) {
-    (theme.text_base, theme.bg_base)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
 
     #[test]
     fn wrap_handles_newlines_and_long_words() {

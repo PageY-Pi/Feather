@@ -42,14 +42,14 @@ pub enum Verbosity {
 }
 
 /// A flattened, scrollable transcript.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Transcript {
     pub rows: Vec<RowLine>,
     /// Per-chat-row visual extents: (ui_key, first row index, row count).
     pub anchors: Vec<(u64, usize, usize)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RowLine {
     pub spans: Line,
     pub ui_key: u64,
@@ -1437,16 +1437,21 @@ fn run_group(
 // Public build API
 // ---------------------------------------------------------------------------
 
-/// Build the full transcript from projected chat rows.
-pub fn build_transcript(
+/// Append the visual rows and anchors for the chat rows `rows[start..]`.
+///
+/// Each row's visual extent is recorded as it is appended; the extent of one
+/// row never overlaps another's, and every extent only moves earlier when the
+/// shared trailing-blank trim pops rows off the very end of `out`.
+fn append_rows(
+    out: &mut Vec<RowLine>,
+    anchors: &mut Vec<(u64, usize, usize)>,
     rows: &[ChatRow],
+    start: usize,
     opts: &ViewOptions,
+    theme: &Theme,
     expanded: &dyn Fn(u64) -> Option<bool>,
-) -> Transcript {
-    let theme = detect_theme();
-    let mut out: Vec<RowLine> = Vec::new();
-    let mut anchors: Vec<(u64, usize, usize)> = Vec::new();
-    let mut index = 0usize;
+) {
+    let mut index = start;
 
     while index < rows.len() {
         let row = &rows[index];
@@ -1461,7 +1466,7 @@ pub fn build_transcript(
             }
             let key = row.ui_key;
             let start = out.len();
-            let block = instructions_group(&members, rows, opts, &theme, expanded);
+            let block = instructions_group(&members, rows, opts, theme, expanded);
             out.extend(block);
             let end = out.len();
             anchors.push((key, start, end - start));
@@ -1484,7 +1489,7 @@ pub fn build_transcript(
                 members.push(cursor);
                 cursor += 1;
             }
-            if let Some(block) = run_group(members.clone(), rows, opts, &theme, expanded) {
+            if let Some(block) = run_group(members.clone(), rows, opts, theme, expanded) {
                 let key = row.ui_key;
                 let start = out.len();
                 out.extend(block);
@@ -1519,12 +1524,487 @@ pub fn build_transcript(
         anchors.push((key, start, end - start));
         index += 1;
     }
+}
 
+/// Build the full transcript from projected chat rows.
+pub fn build_transcript(
+    rows: &[ChatRow],
+    opts: &ViewOptions,
+    expanded: &dyn Fn(u64) -> Option<bool>,
+) -> Transcript {
+    let theme = detect_theme();
+    let mut out: Vec<RowLine> = Vec::new();
+    let mut anchors: Vec<(u64, usize, usize)> = Vec::new();
+    append_rows(&mut out, &mut anchors, rows, 0, opts, &theme, expanded);
     trim_blank_rows(&mut out);
     Transcript { rows: out, anchors }
 }
 
+// ---------------------------------------------------------------------------
+// Incremental cache
+// ---------------------------------------------------------------------------
+/// The render-relevant `ViewOptions` fields; any change forces a full rebuild.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewSignature {
+    width: usize,
+    thinking_visible: bool,
+    group_exploration: bool,
+    verbosity: u8,
+    show_timestamps: bool,
+    animations: bool,
+}
+
+#[allow(dead_code)]
+impl ViewSignature {
+    fn from_opts(opts: &ViewOptions) -> Self {
+        ViewSignature {
+            width: opts.width,
+            thinking_visible: opts.thinking_visible,
+            group_exploration: opts.group_exploration,
+            verbosity: match opts.verbosity {
+                Verbosity::Low => 0,
+                Verbosity::Medium => 1,
+                Verbosity::High => 2,
+            },
+            show_timestamps: opts.show_timestamps,
+            animations: opts.animations,
+        }
+    }
+}
+
+#[allow(dead_code)]
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+#[allow(dead_code)]
+fn mix_u64(state: u64, value: u64) -> u64 {
+    (state ^ value).wrapping_mul(0x0000_0100_0000_01b3)
+}
+
+#[inline]
+#[allow(dead_code)]
+fn mix_byte(state: u64, byte: u8) -> u64 {
+    mix_u64(state, byte as u64)
+}
+
+/// Mix a string's length and a bounded probe of its head and tail (no
+/// allocation, O(1) per string). Streaming appends change the length; equal
+/// length replacements are caught by the head/tail bytes.
+#[inline]
+#[allow(dead_code)]
+fn mix_str(state: u64, text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut state = mix_u64(state, bytes.len() as u64);
+    let head = bytes.len().min(8);
+    for &byte in &bytes[..head] {
+        state = mix_byte(state, byte);
+    }
+    for &byte in &bytes[bytes.len() - head..] {
+        state = mix_byte(state, byte);
+    }
+    state
+}
+
+#[inline]
+#[allow(dead_code)]
+fn mix_opt_str(state: u64, text: Option<&str>) -> u64 {
+    match text {
+        Some(text) => mix_str(mix_u64(state, 1), text),
+        None => mix_u64(state, 0),
+    }
+}
+
+/// A cheap fingerprint of everything in a row (plus the caller-supplied
+/// expansion flag) that can change its rendering.
+#[allow(dead_code)]
+fn row_signature(row: &ChatRow, expanded: Option<bool>) -> u64 {
+    let mut state = FNV_OFFSET;
+    state = mix_u64(state, row.ui_key);
+    state = mix_u64(
+        state,
+        match row.kind {
+            RowKind::User => 0,
+            RowKind::Assistant => 1,
+            RowKind::Tool => 2,
+            RowKind::Notice => 3,
+            RowKind::Error => 4,
+        },
+    );
+    state = mix_str(state, &row.text);
+    state = mix_str(state, &row.thinking);
+    state = mix_str(state, &row.tool_name);
+    state = mix_opt_str(state, row.tool_output.as_deref());
+    state = mix_u64(state, row.tool_error as u64);
+    state = mix_u64(state, row.streaming as u64);
+    state = mix_u64(state, expanded.map_or(2, |v| v as u64));
+    state = mix_u64(state, row.group_expanded.map_or(2, |v| v as u64));
+    state = mix_opt_str(state, row.model.as_deref());
+    state = mix_u64(state, row.timestamp_ms.unwrap_or(u64::MAX));
+    state = mix_u64(
+        state,
+        match row.stop_reason {
+            None => 0,
+            Some(feather_core::message::StopReason::Stop) => 1,
+            Some(feather_core::message::StopReason::ToolUse) => 2,
+            Some(feather_core::message::StopReason::Length) => 3,
+            Some(feather_core::message::StopReason::Aborted) => 4,
+            Some(feather_core::message::StopReason::Error) => 5,
+        },
+    );
+    state = mix_u64(state, row.output_tokens.unwrap_or(u64::MAX));
+    state = mix_u64(state, row.elapsed.map(f64::to_bits).unwrap_or(u64::MAX));
+    state = mix_str(state, &row.tool_args);
+    state = mix_str(state, &row.tool_detail);
+    state = mix_u64(state, row.images.len() as u64);
+    for image in &row.images {
+        state = mix_str(state, &image.media_type);
+        state = mix_str(state, &image.data);
+    }
+    state = mix_u64(state, row.tool_details.is_some() as u64);
+    // `tool_input` is only rendered for todo rows (`render_todo` reads the
+    // `todos` array). Include a null flag everywhere and, for todo rows, the
+    // array length plus a probe of the first entry so streaming todo updates
+    // invalidate the row. (Other tools use the row's `tool_args` instead.)
+    let name = row.tool_name.to_lowercase();
+    let todos = if row.kind == RowKind::Tool
+        && matches!(name.as_str(), "todoread" | "todowrite" | "todo")
+    {
+        row.tool_input.get("todos").and_then(|v| v.as_array())
+    } else {
+        None
+    };
+    state = mix_u64(state, todos.map_or(0, |array| array.len() as u64 + 1));
+    if let Some(first) = todos.and_then(|array| array.first()) {
+        state = mix_str(state, &first.to_string());
+    }
+    state
+}
+#[allow(dead_code)]
+/// Where a block of chat rows lives in the cached transcript. `start` is the
+/// first visual row and `len` covers every visual row the block appended,
+/// including any trailing spacing row, so consecutive blocks tile the output
+/// without overlaps or gaps (until the trailing-blank trim at the very end).
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct BlockExtent {
+    start: usize,
+    len: usize,
+    /// First chat-row index of the block.
+    row_start: usize,
+    /// Number of chat rows the block covers (1 for lone rows, the run length
+    /// for instruction notices and grouped runs, and 1 per member when a
+    /// groupable run collapsed to individual rows).
+    row_count: usize,
+    /// Index in `Transcript::anchors` of the block's first anchor.
+    anchor_index: usize,
+    anchor_count: usize,
+}
+
+#[derive(Default)]
+pub struct TranscriptCache {
+    view: Option<ViewSignature>,
+    /// Signatures of the chat rows from the last update, in row order.
+    signatures: Vec<u64>,
+    /// Block extents from the last update, in order. Blocks tile the
+    /// transcript rows plus `trimmed_tail`.
+    blocks: Vec<BlockExtent>,
+    /// Trailing blank visual rows produced by the last suffix build that the
+    /// shared trailing-blank trim removed from `transcript.rows`. They are
+    /// kept aside (not re-attached) so a later splice can resume from the
+    /// untrimmed end without re-laying out any prefix row.
+    trimmed_tail: Vec<RowLine>,
+    /// The trimmed projection returned to callers. This is the canonical
+    /// storage: prefix rows are kept in place across updates instead of being
+    /// cloned out of a separate untrimmed buffer.
+    transcript: Transcript,
+}
+
+#[allow(dead_code)]
+impl TranscriptCache {
+    pub fn new() -> Self {
+        TranscriptCache::default()
+    }
+
+    /// Return the transcript for `rows` under `opts`, reusing previous work when possible.
+    pub fn update<'a>(
+        &'a mut self,
+        rows: &[ChatRow],
+        opts: &ViewOptions,
+        expanded: &dyn Fn(u64) -> Option<bool>,
+    ) -> &'a Transcript {
+        let view = ViewSignature::from_opts(opts);
+        let theme = detect_theme();
+
+        // O(rows) cheap signatures: no string hashing beyond a few boundary
+        // bytes and no allocations per row.
+        let new_signatures: Vec<u64> = rows
+            .iter()
+            .map(|row| row_signature(row, expanded(row.ui_key)))
+            .collect();
+
+        if self.view != Some(view) {
+            // Layout options changed: rebuild everything.
+            self.rebuild(rows, opts, &theme, expanded);
+            self.view = Some(view);
+            self.signatures = new_signatures;
+            return &self.transcript;
+        }
+
+        // First chat row whose signature differs, or the first new row.
+        let old_len = self.signatures.len();
+        let mut k = 0usize;
+        while k < old_len && k < new_signatures.len() && self.signatures[k] == new_signatures[k] {
+            k += 1;
+        }
+        if k == old_len && k == new_signatures.len() {
+            // Nothing changed at all.
+            return &self.transcript;
+        }
+
+        // Find the first row of the block containing `k`. When rows were
+        // Find the first row that must be re-laid out: the start of the old
+        // block that overlaps row `k` (blocks may have grouped several rows),
+        // then walk back over the run of same-kind rows in the new rows — the
+        // same two predicates `append_rows` groups by: consecutive instruction
+        // notices and consecutive groupable leaves.
+        let mut j = k.min(rows.len());
+        if let Some(block) = self
+            .blocks
+            .iter()
+            .find(|block| block.row_start <= j && j < block.row_start + block.row_count)
+        {
+            j = j.min(block.row_start);
+        } else if j == rows.len() && j > 0 {
+            if let Some(block) = self.blocks.iter().rev().find(|block| block.row_start < j) {
+                j = block.row_start;
+            }
+        }
+        while j > 0 && j < rows.len() && same_block(&rows[j - 1], &rows[j], opts) {
+            j -= 1;
+        }
+        let row_start = j;
+
+        // Keep the blocks strictly before row `row_start`; they tile the
+        // untrimmed visual rows, so the prefix ends exactly where the first
+        // dropped block starts. Blocks stamped after the last update's trim
+        // still point past the trimmed end; re-attach the trailing blanks so
+        // `len`, `start` and the anchors stay in untrimmed coordinates.
+        self.restore_trimmed_tail();
+        let kept_blocks = self
+            .blocks
+            .iter()
+            .position(|block| block.row_start + block.row_count > row_start)
+            .unwrap_or(self.blocks.len());
+        let prefix_rows = self
+            .blocks
+            .get(kept_blocks)
+            .map(|block| block.start)
+            .unwrap_or(self.transcript.rows.len());
+        let prefix_anchors = self
+            .blocks
+            .get(kept_blocks)
+            .map(|block| block.anchor_index)
+            .unwrap_or(self.transcript.anchors.len());
+        let prefix_rows = prefix_rows.min(self.transcript.rows.len());
+        let prefix_anchors = prefix_anchors.min(self.transcript.anchors.len());
+        // Drop the suffix in place: truncating keeps the prefix rows' and
+        // anchors' allocations, so nothing is cloned.
+        self.transcript.rows.truncate(prefix_rows);
+        self.transcript.anchors.truncate(prefix_anchors);
+        self.blocks.truncate(kept_blocks);
+
+        self.rebuild_suffix(rows, row_start, opts, &theme, expanded);
+        self.trim_trailing_tail();
+
+        self.view = Some(view);
+        self.signatures = new_signatures;
+        &self.transcript
+    }
+
+    /// Re-attach the trailing blank rows the last update moved into
+    /// `trimmed_tail`, putting `transcript.rows.len()` back to the untrimmed
+    /// extent that `blocks` and `anchors` describe.
+    fn restore_trimmed_tail(&mut self) {
+        if !self.trimmed_tail.is_empty() {
+            self.transcript.rows.append(&mut self.trimmed_tail);
+        }
+    }
+
+    /// Move trailing blank rows off the end of `transcript.rows` into
+    /// `trimmed_tail` (popped in reverse order; `restore_trimmed_tail` puts
+    /// them back). The public transcript therefore matches
+    /// `build_transcript`'s trimmed rows while the untrimmed extent of the
+    /// last blocks stays recoverable.
+    fn trim_trailing_tail(&mut self) {
+        self.trimmed_tail.clear();
+        while self
+            .transcript
+            .rows
+            .last()
+            .map(|row| row.is_spacing)
+            .unwrap_or(false)
+        {
+            if let Some(row) = self.transcript.rows.pop() {
+                self.trimmed_tail.push(row);
+            }
+        }
+    }
+
+    /// Lay out `rows[row_start..]` and append its block extents, in order,
+    /// after the unchanged prefix blocks already recorded.
+    fn rebuild_suffix(
+        &mut self,
+        rows: &[ChatRow],
+        row_start: usize,
+        opts: &ViewOptions,
+        theme: &Theme,
+        expanded: &dyn Fn(u64) -> Option<bool>,
+    ) {
+        let mut index = row_start;
+        while index < rows.len() {
+            let start = self.transcript.rows.len();
+            let anchor_index = self.transcript.anchors.len();
+            let row = &rows[index];
+            if is_instruction_notice(row) {
+                let mut end = index;
+                while end < rows.len() && is_instruction_notice(&rows[end]) {
+                    end += 1;
+                }
+                let members: Vec<usize> = (index..end).collect();
+                let key = row.ui_key;
+                let block = instructions_group(&members, rows, opts, theme, expanded);
+                let block_len = block.len();
+                self.transcript.rows.extend(block);
+                self.transcript.anchors.push((key, start, block_len));
+                if block_len > 0
+                    && !self
+                        .transcript
+                        .rows
+                        .last()
+                        .map(|line| line.is_spacing)
+                        .unwrap_or(false)
+                {
+                    self.transcript.rows.push(RowLine {
+                        spans: Vec::new(),
+                        ui_key: key,
+                        is_spacing: true,
+                    });
+                }
+                let len = self.transcript.rows.len() - start;
+                self.blocks.push(BlockExtent {
+                    start,
+                    len,
+                    row_start: index,
+                    row_count: end - index,
+                    anchor_index,
+                    anchor_count: 1,
+                });
+                index = end;
+                continue;
+            }
+            if is_groupable_leaf(row, opts) {
+                let mut end = index;
+                while end < rows.len() && is_groupable_leaf(&rows[end], opts) {
+                    end += 1;
+                }
+                let members: Vec<usize> = (index..end).collect();
+                if let Some(block) = run_group(members.clone(), rows, opts, theme, expanded) {
+                    let key = row.ui_key;
+                    let block_len = block.len();
+                    self.transcript.rows.extend(block);
+                    self.transcript.anchors.push((key, start, block_len));
+                    if block_len > 0
+                        && !self
+                            .transcript
+                            .rows
+                            .last()
+                            .map(|line| line.is_spacing)
+                            .unwrap_or(false)
+                    {
+                        self.transcript.rows.push(RowLine {
+                            spans: Vec::new(),
+                            ui_key: key,
+                            is_spacing: true,
+                        });
+                    }
+                    let len = self.transcript.rows.len() - start;
+                    self.blocks.push(BlockExtent {
+                        start,
+                        len,
+                        row_start: index,
+                        row_count: end - index,
+                        anchor_index,
+                        anchor_count: 1,
+                    });
+                } else {
+                    for member in &members {
+                        self.push_single(*member, &rows[*member], opts);
+                    }
+                }
+                index = end;
+                continue;
+            }
+            self.push_single(index, row, opts);
+            index += 1;
+        }
+    }
+
+    fn push_single(&mut self, row_index: usize, row: &ChatRow, opts: &ViewOptions) {
+        let start = self.transcript.rows.len();
+        let anchor_index = self.transcript.anchors.len();
+        let block = render_single(row, opts);
+        let block_len = block.len();
+        let key = row.ui_key;
+        self.transcript.rows.extend(block);
+        self.transcript.anchors.push((key, start, block_len));
+        let len = self.transcript.rows.len() - start;
+        self.blocks.push(BlockExtent {
+            start,
+            len,
+            row_start: row_index,
+            row_count: 1,
+            anchor_index,
+            anchor_count: 1,
+        });
+    }
+
+    fn rebuild(
+        &mut self,
+        rows: &[ChatRow],
+        opts: &ViewOptions,
+        theme: &Theme,
+        expanded: &dyn Fn(u64) -> Option<bool>,
+    ) {
+        self.transcript.rows.clear();
+        self.transcript.anchors.clear();
+        self.trimmed_tail.clear();
+        self.blocks.clear();
+        self.rebuild_suffix(rows, 0, opts, theme, expanded);
+        // `build_transcript` drops leading blanks before trailing ones; nothing
+        // a row renderer emits can start with a spacing row, but mirror the
+        // trim anyway so `update` stays byte-identical if that ever changes.
+        while self
+            .transcript
+            .rows
+            .first()
+            .map(|row| row.is_spacing)
+            .unwrap_or(false)
+        {
+            self.transcript.rows.remove(0);
+        }
+        self.trim_trailing_tail();
+    }
+}
+
+#[allow(dead_code)]
+fn same_block(a: &ChatRow, b: &ChatRow, opts: &ViewOptions) -> bool {
+    (is_instruction_notice(a) && is_instruction_notice(b))
+        || (is_groupable_leaf(a, opts) && is_groupable_leaf(b, opts))
+}
+
 /// Return visual-row spans for a single chat row in isolation (used by tests).
+#[cfg(test)]
 pub fn render_row(row: &ChatRow, opts: &ViewOptions, theme: &Theme) -> Transcript {
     let _ = theme;
     let mut rows = render_single(row, opts);
@@ -1577,20 +2057,13 @@ pub fn draw_transcript(
     max_scroll
 }
 
+#[cfg(test)]
 pub fn row_visual_span(transcript: &Transcript, ui_key: u64) -> Option<(usize, usize)> {
     transcript
         .anchors
         .iter()
         .find(|(key, _, _)| *key == ui_key)
         .map(|(_, start, len)| (*start, *len))
-}
-
-pub fn group_icon(expanded: bool) -> &'static str {
-    if expanded {
-        "−"
-    } else {
-        "+"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,7 +2073,7 @@ pub fn group_icon(expanded: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ChatRow, RowKind};
+    use crate::types::{ChatRow, RowImage, RowKind};
     use serde_json::json;
 
     fn opts(width: usize) -> ViewOptions {
@@ -1788,5 +2261,630 @@ mod tests {
             "error row not colored: {:?}",
             text_of(&transcript)
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // TranscriptCache
+    // -----------------------------------------------------------------------
+
+    fn assert_cache_matches_full(
+        cache: &mut TranscriptCache,
+        rows: &[ChatRow],
+        opts: &ViewOptions,
+        expanded: &dyn Fn(u64) -> Option<bool>,
+        step: &str,
+    ) {
+        let cached = cache.update(rows, opts, expanded).clone();
+        let full = build_transcript(rows, opts, expanded);
+        let first_diff = cached
+            .rows
+            .iter()
+            .zip(full.rows.iter())
+            .position(|(a, b)| a != b)
+            .or_else(|| {
+                (cached.rows.len() != full.rows.len())
+                    .then_some(cached.rows.len().min(full.rows.len()))
+            });
+        assert!(
+            first_diff.is_none(),
+            "rows mismatch after {step} at {:?}: len cache={} full={}; cache={:?} full={:?}",
+            first_diff,
+            cached.rows.len(),
+            full.rows.len(),
+            first_diff.and_then(|i| cached.rows.get(i)),
+            first_diff.and_then(|i| full.rows.get(i)),
+        );
+        assert_eq!(
+            cached.anchors, full.anchors,
+            "anchors mismatch after {step}: cache={:?} full={:?}",
+            cached.anchors, full.anchors
+        );
+        assert_eq!(cached, full, "transcript mismatch after {step}");
+    }
+
+    /// One mixed stream covering every row kind, grouping run and collapse
+    /// path: user card, streaming assistant, finalised assistant with footer,
+    /// exploration tools, thinking-only rows, instruction notices, shell with
+    /// output, todo, error, notice, diagnostics.
+    fn seed_rows() -> Vec<ChatRow> {
+        let mut rows: Vec<ChatRow> = Vec::new();
+
+        let mut user = ChatRow::new(
+            RowKind::User,
+            "please read the files and check the todo list",
+        );
+        user.images = vec![RowImage {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        }];
+        rows.push(user);
+
+        // A streaming assistant row that is later appended to and finalised.
+        let mut assistant = ChatRow::new(RowKind::Assistant, "Working on it: ");
+        assistant.thinking = "Considering the task".into();
+        assistant.streaming = true;
+        rows.push(assistant);
+
+        // Exploration run (grouped when group_exploration is on).
+        for (name, args) in [
+            ("read", "src/a.rs"),
+            ("read", "src/b.rs"),
+            ("grep", "fn main"),
+        ] {
+            let mut tool = ChatRow::new(RowKind::Tool, "");
+            tool.tool_name = name.into();
+            tool.tool_args = args.into();
+            tool.streaming = true;
+            rows.push(tool);
+        }
+
+        // Hidden thinking rows (thinking_visible == false) group together.
+        for text in ["first thought", "second thought"] {
+            let mut thought = ChatRow::new(RowKind::Assistant, "");
+            thought.thinking = text.into();
+            thought.model = Some("anthropic/claude-sonnet-4".into());
+            rows.push(thought);
+        }
+
+        // Instruction notices group together.
+        rows.push(ChatRow::new(
+            RowKind::Notice,
+            "Instructions from ~/AGENTS.md loaded",
+        ));
+        rows.push(ChatRow::new(RowKind::Notice, "Loaded ~/CLAUDE.md"));
+
+        // Block tool with output.
+        let mut shell = ChatRow::new(RowKind::Tool, "");
+        shell.tool_name = "bash".into();
+        shell.tool_detail = "seq 30".into();
+        shell.tool_output = Some(
+            (1..=30)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        shell.streaming = true;
+        rows.push(shell);
+
+        // Todo row (reads tool_input["todos"]).
+        let mut todo = ChatRow::new(RowKind::Tool, "");
+        todo.tool_name = "todowrite".into();
+        todo.tool_input = json!({
+            "todos": [
+                {"content": "done thing", "status": "completed"},
+                {"content": "doing thing", "status": "in_progress"}
+            ]
+        });
+        rows.push(todo);
+
+        // A finalized assistant row with a footer.
+        let mut final_assistant = ChatRow::new(RowKind::Assistant, "All done here.");
+        final_assistant.model = Some("anthropic/claude-sonnet-4".into());
+        final_assistant.output_tokens = Some(120);
+        final_assistant.elapsed = Some(1.25);
+        rows.push(final_assistant);
+
+        // Error + diagnostic notice + diagnostic tool.
+        rows.push(ChatRow::new(RowKind::Error, "something blew up"));
+        rows.push(ChatRow::new(
+            RowKind::Notice,
+            "<feather-runtime-diagnostic>runtime diagnostic line</feather-runtime-diagnostic>",
+        ));
+        let mut diagnostics = ChatRow::new(RowKind::Tool, "");
+        diagnostics.tool_name = "diagnostics".into();
+        diagnostics.tool_args = "src/a.rs".into();
+        diagnostics.streaming = true;
+        rows.push(diagnostics);
+
+        // Trailing exploration tools so there's a tail block to splice.
+        for (name, args) in [("webfetch", "https://example.com"), ("glob", "**/*.rs")] {
+            let mut tool = ChatRow::new(RowKind::Tool, "");
+            tool.tool_name = name.into();
+            tool.tool_args = args.into();
+            rows.push(tool);
+        }
+
+        rows
+    }
+
+    fn expanded_for(keys: &[u64]) -> impl Fn(u64) -> Option<bool> + '_ {
+        move |key: u64| keys.contains(&key).then_some(true)
+    }
+
+    #[test]
+    fn cache_matches_full_build_through_many_mutations() {
+        let mut cache = TranscriptCache::new();
+        let mut rows = seed_rows();
+        let mut opts = opts(80);
+        let mut expanded_keys: Vec<u64> = Vec::new();
+        let mut step = 0usize;
+
+        // First update: everything built fresh.
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "initial");
+        }
+
+        // Unchanged update: the cache must return the same transcript.
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "unchanged");
+        }
+
+        // Append chars to the last streaming assistant row's text and
+        // thinking, flip streaming, and finalize by replacing both.
+        let assistant_index = rows
+            .iter()
+            .position(|row| row.kind == RowKind::Assistant && row.streaming)
+            .unwrap();
+        for suffix in ["a", "bc", "\nsecond line", " and more text"] {
+            rows[assistant_index].text.push_str(suffix);
+            rows[assistant_index].thinking.push_str(suffix);
+            step += 1;
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(
+                &mut cache,
+                &rows,
+                &opts,
+                &expanded,
+                &format!("append chars {step}"),
+            );
+        }
+        rows[assistant_index].streaming = false;
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "flip streaming");
+        }
+        rows[assistant_index].text = "Final answer text".into();
+        rows[assistant_index].thinking = "Final thought".into();
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "finalize last");
+        }
+
+        // Change tool_output on a shell tool (grow, then shrink to same-length
+        // different content to exercise the content probe).
+        let shell_index = rows
+            .iter()
+            .position(|row| row.kind == RowKind::Tool && row.tool_name == "bash")
+            .unwrap();
+        rows[shell_index].tool_output = Some("only one line".into());
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "change tool_output");
+        }
+        rows[shell_index].tool_output = Some("only ONE line".into());
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(
+                &mut cache,
+                &rows,
+                &opts,
+                &expanded,
+                "same-length tool_output replacement",
+            );
+        }
+
+        // Flip `expanded` on a middle row (a shell row is shown in full).
+        rows[shell_index].expanded = true;
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "flip expanded");
+        }
+
+        // Flip `group_expanded` on a middle tool row.
+        let middle_tool = rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.kind == RowKind::Tool && row.tool_name == "read")
+            .map(|(index, _)| index)
+            .unwrap();
+        rows[middle_tool].group_expanded = Some(true);
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "flip group_expanded");
+        }
+
+        // Flip `expanded` via the callback for a middle row.
+        expanded_keys.push(rows[middle_tool + 1].ui_key);
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(
+                &mut cache,
+                &rows,
+                &opts,
+                &expanded,
+                "flip callback expanded",
+            );
+        }
+
+        // Toggle view options one at a time.
+        for (label, mutate) in [
+            (
+                "verbosity medium",
+                (|o: &mut ViewOptions| o.verbosity = Verbosity::Medium) as fn(&mut ViewOptions),
+            ),
+            ("verbosity high", |o: &mut ViewOptions| {
+                o.verbosity = Verbosity::High
+            }),
+            ("verbosity low", |o: &mut ViewOptions| {
+                o.verbosity = Verbosity::Low
+            }),
+            ("timestamps", |o: &mut ViewOptions| o.show_timestamps = true),
+            ("timestamps off", |o: &mut ViewOptions| {
+                o.show_timestamps = false
+            }),
+            ("thinking visible", |o: &mut ViewOptions| {
+                o.thinking_visible = true
+            }),
+            ("thinking hidden", |o: &mut ViewOptions| {
+                o.thinking_visible = false
+            }),
+            ("no grouping", |o: &mut ViewOptions| {
+                o.group_exploration = false
+            }),
+            ("grouping", |o: &mut ViewOptions| o.group_exploration = true),
+            ("narrow", |o: &mut ViewOptions| o.width = 40),
+            ("wide", |o: &mut ViewOptions| o.width = 120),
+            ("animations", |o: &mut ViewOptions| o.animations = true),
+        ] {
+            mutate(&mut opts);
+            step += 1;
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, label);
+        }
+
+        // Pop a row from the end, then truncate to fewer rows, then truncate
+        // right into the middle of a grouped run.
+        rows.pop();
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "pop last");
+        }
+        for keep in [rows.len().saturating_sub(3), 8, 5, 1, 0] {
+            rows.truncate(keep);
+            step += 1;
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(
+                &mut cache,
+                &rows,
+                &opts,
+                &expanded,
+                &format!("truncate {keep}"),
+            );
+        }
+
+        // Re-append rows (grow back from empty), including notices and
+        // groupable runs, to exercise the append path from a small cache.
+        rows = seed_rows();
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "re-append seed rows");
+        }
+
+        // Append a new row on the end.
+        let mut extra = ChatRow::new(RowKind::Assistant, "");
+        extra.thinking = "late thought".into();
+        extra.streaming = true;
+        rows.push(extra);
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "append one row");
+        }
+        rows.last_mut().unwrap().thinking.push_str(" more");
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "append to new row");
+        }
+
+        // Change a todo row's tool_input and a row's ui_key.
+        let todo_index = rows
+            .iter()
+            .position(|row| row.tool_name == "todowrite")
+            .unwrap();
+        rows[todo_index].tool_input = json!({"todos": []});
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "todo emptied");
+        }
+        rows[todo_index].ui_key = 424242;
+        step += 1;
+        {
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(&mut cache, &rows, &opts, &expanded, "ui_key changed");
+        }
+        let _ = step;
+    }
+
+    #[test]
+    fn cache_splices_trailing_rows_without_rebuilding_prefix() {
+        let mut cache = TranscriptCache::new();
+        let mut rows = seed_rows();
+        let opts = opts(80);
+        let expanded = no_expand();
+
+        let first = cache.update(&rows, &opts, &expanded).clone();
+        assert_eq!(first, build_transcript(&rows, &opts, &expanded));
+
+        // Appending to the last row must keep the earlier anchors untouched,
+        // and the result must still be identical to a full build.
+        let last = rows.len() - 1;
+        rows[last].tool_args.push_str("/extra/path");
+        let cached = cache.update(&rows, &opts, &expanded).clone();
+        let full = build_transcript(&rows, &opts, &expanded);
+        assert_eq!(cached, full, "cached transcript diverged after tail edit");
+
+        // The cached transcript is itself a valid source for drawing/anchors.
+        let key = rows[last].ui_key;
+        assert_eq!(
+            row_visual_span(&cached, key),
+            row_visual_span(&full, key),
+            "tail row anchor diverged"
+        );
+        // And a few earlier anchors agree too.
+        for row in rows.iter().take(4) {
+            assert_eq!(
+                row_visual_span(&cached, row.ui_key),
+                row_visual_span(&full, row.ui_key),
+                "anchor diverged for key {}",
+                row.ui_key
+            );
+        }
+
+        // An unchanged update returns an equal transcript.
+        let again = cache.update(&rows, &opts, &expanded).clone();
+        assert_eq!(again, full);
+    }
+
+    /// A suffix-only update must move the unchanged prefix rows instead of
+    /// cloning them. The heap buffers backing a prefix row's spans and the
+    /// backing buffer of `transcript.anchors` must therefore keep the same
+    /// addresses across the update (the outer `Vec`s may reallocate, but the
+    /// inner allocations are only copied if the prefix row was deep-cloned).
+    #[test]
+    fn cache_splice_keeps_prefix_allocations() {
+        let mut cache = TranscriptCache::new();
+        let mut rows = seed_rows();
+        let opts = opts(80);
+        let expanded = no_expand();
+
+        cache.update(&rows, &opts, &expanded);
+        // The first row is the user card's top border, a non-spacing row in
+        // the unchanged prefix.
+        let prefix_row = |rows: &[RowLine]| -> *const u8 {
+            let row = &rows[0];
+            assert!(!row.spans.is_empty(), "prefix row lost its spans");
+            let span = &row.spans[0];
+            assert!(!span.text.is_empty(), "prefix span lost its text");
+            span.text.as_ptr()
+        };
+        let row_span_ptr = prefix_row(&cache.transcript.rows);
+        let span_table_ptr = cache.transcript.rows[0].spans.as_ptr() as *const Span;
+        let anchors_ptr = cache.transcript.anchors.as_ptr();
+        let anchors_len = cache.transcript.anchors.len();
+        assert!(anchors_len > 8, "seed should have many anchors");
+
+        // Grow the last row's tool args: only the trailing block is re-laid out.
+        let last = rows.len() - 1;
+        rows[last].tool_args.push_str("/extra/path");
+        cache.update(&rows, &opts, &expanded);
+
+        assert_eq!(
+            prefix_row(&cache.transcript.rows),
+            row_span_ptr,
+            "prefix row text was reallocated/cloned by the splice"
+        );
+        assert_eq!(
+            cache.transcript.rows[0].spans.as_ptr() as *const Span,
+            span_table_ptr,
+            "prefix row span table was reallocated/cloned by the splice"
+        );
+        // Anchors for the untouched prefix stay at the same addresses: the
+        // anchor vector is truncated in place, not rebuilt from a clone.
+        for (offset, anchor) in cache.transcript.anchors[..anchors_len - 1]
+            .iter()
+            .enumerate()
+        {
+            let current = anchor as *const (u64, usize, usize);
+            assert_eq!(
+                current,
+                unsafe { anchors_ptr.add(offset) },
+                "anchor {offset} was moved by the splice"
+            );
+        }
+        assert_eq!(
+            cache.transcript.anchors.as_slice(),
+            build_transcript(&rows, &opts, &expanded).anchors.as_slice(),
+            "cached anchors diverged"
+        );
+    }
+
+    /// Deterministic pseudo-random mutation walk over the seed rows with an
+    /// LCG, checking every single step against `build_transcript`.
+    #[test]
+    fn cache_matches_full_build_under_randomized_mutations() {
+        let mut state: u64 = 0x5eed_1234_abcd_9876;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+
+        let mut cache = TranscriptCache::new();
+        let mut rows = seed_rows();
+        let mut opts = opts(80);
+        let mut expanded_keys: Vec<u64> = Vec::new();
+
+        for step in 0..400u32 {
+            let roll = next() % 100;
+            match roll {
+                0..=24 if !rows.is_empty() => {
+                    // Touch a random row's text/thinking/tool_output.
+                    let index = next() as usize % rows.len();
+                    match next() % 4 {
+                        0 => rows[index].text.push_str(" x"),
+                        1 => rows[index].thinking.push_str("思考"),
+                        2 => {
+                            let out = rows[index].tool_output.clone().unwrap_or_default();
+                            rows[index].tool_output = Some(format!("{out}\n尾 tail"));
+                        }
+                        _ => rows[index].streaming = !rows[index].streaming,
+                    }
+                }
+                25..=34 if !rows.is_empty() => {
+                    // Pop a random row (often the last).
+                    let index = if next() % 2 == 0 {
+                        rows.len() - 1
+                    } else {
+                        next() as usize % rows.len()
+                    };
+                    rows.remove(index);
+                }
+                35..=44 => {
+                    // Truncate to a random prefix.
+                    let keep = next() as usize % (rows.len() + 1);
+                    rows.truncate(keep);
+                }
+                45..=59 => {
+                    // Append a random row kind.
+                    let mut row = match next() % 5 {
+                        0 => ChatRow::new(RowKind::User, format!("user {step}")),
+                        1 | 2 => {
+                            let mut r = ChatRow::new(RowKind::Assistant, format!("answer {step}"));
+                            r.thinking = format!("thought {step}");
+                            r.streaming = next() % 2 == 0;
+                            r.model = (next() % 2 == 0).then(|| "openai/gpt-5".to_string());
+                            r
+                        }
+                        3 => {
+                            let names = ["read", "grep", "bash", "webfetch", "todowrite"];
+                            let mut r = ChatRow::new(RowKind::Tool, "");
+                            r.tool_name = names[next() as usize % names.len()].into();
+                            r.tool_args = format!("arg-{}", next() % 7);
+                            r.streaming = next() % 2 == 0;
+                            r.tool_output = (next() % 2 == 0).then(|| format!("out {step}"));
+                            if r.tool_name == "todowrite" {
+                                r.tool_input = json!({"todos": [{"content": format!("t{step}"), "status": "pending"}]});
+                            }
+                            r
+                        }
+                        _ => {
+                            let n = next() % 3;
+                            let text = match n {
+                                0 => format!("Instructions from ~/x{step}.md"),
+                                1 => format!("Loaded ~/y{step}.md"),
+                                _ => format!("notice {step}"),
+                            };
+                            ChatRow::new(RowKind::Notice, text)
+                        }
+                    };
+                    row.ui_key = 100_000 + step as u64;
+                    rows.push(row);
+                }
+                60..=69 if !rows.is_empty() => {
+                    // Flip `expanded`, `group_expanded` or toggle callback expansion.
+                    let index = next() as usize % rows.len();
+                    match next() % 3 {
+                        0 => rows[index].expanded = !rows[index].expanded,
+                        1 => rows[index].group_expanded = Some(next() % 2 == 0),
+                        _ => {
+                            let key = rows[index].ui_key;
+                            if let Some(pos) = expanded_keys.iter().position(|k| *k == key) {
+                                expanded_keys.remove(pos);
+                            } else {
+                                expanded_keys.push(key);
+                            }
+                        }
+                    }
+                }
+                70..=79 => {
+                    // Toggle a view option.
+                    match next() % 5 {
+                        0 => opts.thinking_visible = !opts.thinking_visible,
+                        1 => opts.group_exploration = !opts.group_exploration,
+                        2 => {
+                            opts.verbosity = match next() % 3 {
+                                0 => Verbosity::Low,
+                                1 => Verbosity::Medium,
+                                _ => Verbosity::High,
+                            }
+                        }
+                        3 => opts.show_timestamps = !opts.show_timestamps,
+                        _ => {
+                            opts.width = [20, 40, 80, 120][next() as usize % 4];
+                        }
+                    }
+                }
+                80..=89 if !rows.is_empty() => {
+                    // Shrink a string with a same-length replacement.
+                    let index = next() as usize % rows.len();
+                    if rows[index].text.len() >= 2 {
+                        let len = rows[index].text.len();
+                        let prefix: String = rows[index]
+                            .text
+                            .chars()
+                            .next()
+                            .map(|c| c.to_string())
+                            .unwrap_or_default();
+                        rows[index].text = format!("{prefix}{}", "z".repeat(len - prefix.len()));
+                    }
+                }
+                90..=94 if !rows.is_empty() => {
+                    // Finalize the last row.
+                    if let Some(last) = rows.last_mut() {
+                        last.streaming = false;
+                        last.stop_reason = Some(feather_core::message::StopReason::Stop);
+                        last.output_tokens = Some(next() as u64 % 500);
+                        last.elapsed = Some((next() % 5000) as f64 / 1000.0);
+                    }
+                }
+                _ => {
+                    // Reset to the seed.
+                    rows = seed_rows();
+                }
+            }
+
+            let expanded = expanded_for(&expanded_keys);
+            assert_cache_matches_full(
+                &mut cache,
+                &rows,
+                &opts,
+                &expanded,
+                &format!("random step {step} (roll {roll})"),
+            );
+        }
     }
 }

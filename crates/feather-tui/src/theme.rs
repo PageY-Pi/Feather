@@ -167,6 +167,7 @@ fn hue_ramp(hue: Hue) -> &'static [Rgba; 9] {
 }
 
 /// 1-based hue step lookup: `step(GRAY, 100) == white`.
+#[cfg(test)]
 pub fn step(ramp: &[Rgba; 9], step: u16) -> Rgba {
     let idx = ((step / 100).saturating_sub(1) as usize).min(8);
     ramp[idx]
@@ -175,10 +176,10 @@ pub fn step(ramp: &[Rgba; 9], step: u16) -> Rgba {
 pub const GRAY_100: Rgba = Rgba::hex(0xffffff);
 pub const GRAY_200: Rgba = Rgba::hex(0xb0b0b0);
 pub const GRAY_300: Rgba = Rgba::hex(0x808080);
-pub const GRAY_400: Rgba = Rgba::hex(0x444444);
 pub const GRAY_500: Rgba = Rgba::hex(0x303030);
 pub const GRAY_600: Rgba = Rgba::hex(0x202020);
 pub const GRAY_700: Rgba = Rgba::hex(0x141414);
+#[cfg(test)]
 pub const GRAY_800: Rgba = Rgba::hex(0x101010);
 pub const GRAY_900: Rgba = Rgba::hex(0x080808);
 
@@ -198,26 +199,39 @@ pub struct Theme {
     pub text_muted: Rgba,
     pub text_faint: Rgba,
     /// `text.action.primary.focused` — dialog selected row text.
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub text_action_primary_focused: Rgba,
     /// `text.action.secondary.focused` — dialog selected row secondary text.
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub text_action_secondary_focused: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub text_formfield_selected: Rgba,
     pub error: Rgba,
     pub warning: Rgba,
     pub success: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub info: Rgba,
     pub bg_base: Rgba,
     pub bg_raised: Rgba,
     pub bg_raised_high: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_raised_max: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_action_primary_focused: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_action_primary_hovered: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_action_destructive_base: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_action_destructive_focused: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_hovered: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_selected: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub bg_prompt: Rgba,
     pub border: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub scrollbar: Rgba,
     pub accent: Rgba,
     pub diff_added: Rgba,
@@ -225,7 +239,9 @@ pub struct Theme {
     pub diff_context: Rgba,
     pub diff_bg_added: Rgba,
     pub diff_bg_removed: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub diff_bg_context: Rgba,
+    #[allow(dead_code)] // Palette parity with the opencode v2 theme tokens.
     pub diff_line_number: Rgba,
     pub categorical: [Rgba; 5],
     /// Dialog surface: `@dialog.background.base` = raised.base (dark).

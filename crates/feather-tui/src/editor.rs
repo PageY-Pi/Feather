@@ -24,8 +24,6 @@ pub enum Dir {
     WordRight,
     Home,
     End,
-    BufferStart,
-    BufferEnd,
 }
 
 impl Editor {
@@ -58,10 +56,6 @@ impl Editor {
             self.undo.remove(0);
         }
         self.redo.clear();
-    }
-
-    pub fn snapshot(&mut self) {
-        self.push_undo();
     }
 
     pub fn undo(&mut self) -> bool {
@@ -141,21 +135,6 @@ impl Editor {
         true
     }
 
-    pub fn delete_line(&mut self) {
-        let start = self.line_start(self.cursor);
-        let end = self.line_end(self.cursor);
-        let mut end = end;
-        if self.text[end..].starts_with('\n') {
-            end += 1;
-        }
-        if start == end {
-            return;
-        }
-        self.push_undo();
-        self.text.drain(start..end);
-        self.cursor = start;
-    }
-
     pub fn kill_to_line_end(&mut self) {
         let end = self.line_end(self.cursor);
         if end == self.cursor {
@@ -214,8 +193,6 @@ impl Editor {
             Dir::WordRight => self.cursor = self.word_right(self.cursor),
             Dir::Home => self.cursor = self.line_start(self.cursor),
             Dir::End => self.cursor = self.line_end(self.cursor),
-            Dir::BufferStart => self.cursor = 0,
-            Dir::BufferEnd => self.cursor = self.text.len(),
         }
     }
 
@@ -288,21 +265,6 @@ impl Editor {
             iter.next();
         }
         p
-    }
-
-    /// The text before the cursor on its current line, for the `!shell`
-    /// prefix and `exit` checks.
-    pub fn current_line_before_cursor(&self) -> &str {
-        let start = self.line_start(self.cursor);
-        &self.text[start..self.cursor]
-    }
-
-    pub fn cursor_at_buffer_start(&self) -> bool {
-        self.cursor == 0
-    }
-
-    pub fn cursor_at_line_start(&self) -> bool {
-        self.cursor == self.line_start(self.cursor)
     }
 }
 

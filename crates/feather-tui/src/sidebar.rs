@@ -25,6 +25,7 @@ use ratatui::layout::Rect;
 /// `SESSION_SIDEBAR_WIDTH` — fixed sidebar column width.
 pub const SIDEBAR_WIDTH: u16 = 42;
 /// `SESSION_SIDEBAR_MAX_WIDTH` — upper bound when a layout widens the panel.
+#[cfg(test)]
 pub const SIDEBAR_MAX_WIDTH: u16 = 72;
 
 /// Left/right padding of the sidebar box (`paddingLeft={2} paddingRight={2}`).
@@ -54,16 +55,6 @@ pub enum TodoStatus {
 }
 
 impl TodoStatus {
-    /// `parseTodos` keeps the four known statuses and falls back to `pending`.
-    pub fn parse(s: &str) -> TodoStatus {
-        match s {
-            "in_progress" => TodoStatus::InProgress,
-            "completed" => TodoStatus::Completed,
-            "cancelled" => TodoStatus::Cancelled,
-            _ => TodoStatus::Pending,
-        }
-    }
-
     /// `todoMarker` — unicode variant (Feather always renders unicode).
     pub fn marker(&self) -> &'static str {
         match self {

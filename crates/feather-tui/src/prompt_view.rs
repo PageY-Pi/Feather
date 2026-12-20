@@ -99,7 +99,10 @@ pub struct PromptMeta {
 #[derive(Clone, Debug, Default)]
 pub struct PromptLayout {
     pub height: u16,
+    /// Layout diagnostics asserted by tests; kept for debugging layout math.
+    #[allow(dead_code)]
     pub inner_width: u16,
+    #[allow(dead_code)]
     pub text_rows: usize,
 }
 

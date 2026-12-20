@@ -2,7 +2,6 @@
 
 pub struct Match {
     pub score: i32,
-    pub indices: Vec<usize>,
 }
 
 /// Score `query` against `target`. Case-insensitive subsequence match with
@@ -10,10 +9,7 @@ pub struct Match {
 pub fn score(query: &str, target: &str) -> Option<Match> {
     let q: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
     if q.is_empty() {
-        return Some(Match {
-            score: 0,
-            indices: Vec::new(),
-        });
+        return Some(Match { score: 0 });
     }
     let t: Vec<char> = target.chars().collect();
     let lower: Vec<char> = t.iter().flat_map(|c| c.to_lowercase()).collect();
@@ -76,20 +72,7 @@ pub fn score(query: &str, target: &str) -> Option<Match> {
         total += 8;
     }
     let _ = lower;
-    Some(Match {
-        score: total,
-        indices,
-    })
-}
-
-/// 0..1 confidence similar to fuzzysort's normalized score used for thresholds.
-pub fn confidence(query: &str, target: &str) -> f32 {
-    let Some(m) = score(query, target) else {
-        return 0.0;
-    };
-    let len = target.chars().count().max(1) as f32;
-    let raw = m.score as f32 / (len * 40.0).max(1.0);
-    raw.clamp(0.0, 1.0)
+    Some(Match { score: total })
 }
 
 #[cfg(test)]

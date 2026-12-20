@@ -21,8 +21,6 @@ use unicode_width::UnicodeWidthStr;
 pub const DIALOG_WIDTH_SMALL: u16 = 60;
 /// `dialogWidth("large")`.
 pub const DIALOG_WIDTH_MEDIUM: u16 = 88;
-/// `dialogWidth("xlarge")`, used by the model / provider pickers.
-pub const DIALOG_WIDTH_LARGE: u16 = 116;
 
 /// Smallest panel width we ever draw, even on tiny terminals.
 const MIN_DIALOG_WIDTH: u16 = 20;
@@ -306,6 +304,7 @@ fn centered_rect(terminal: Rect, preferred_width: u16, height: u16, top_ratio: f
 /// at 20, centred horizontally; height from the common dialog shape (title,
 /// two description lines, search + blank row, up to [`MAX_LIST_ROWS`] list
 /// rows, spacer and footer) centred vertically.
+#[cfg(test)]
 pub fn dialog_rect(terminal: Rect, preferred_width: u16) -> Rect {
     if terminal.width == 0 || terminal.height == 0 {
         return Rect::new(terminal.x, terminal.y, 0, 0);

@@ -76,35 +76,6 @@ pub fn truncate_width(text: &str, max_width: usize) -> String {
 pub fn width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
-
-pub fn pad_to(text: &str, target: usize) -> String {
-    let w = width(text);
-    if w >= target {
-        return text.to_string();
-    }
-    format!("{text}{}", " ".repeat(target - w))
-}
-
-/// Left pad by display width.
-pub fn pad_left(text: &str, target: usize) -> String {
-    let w = width(text);
-    if w >= target {
-        return text.to_string();
-    }
-    format!("{}{text}", " ".repeat(target - w))
-}
-
-pub fn relative_time(now_ms: u64, then_ms: u64) -> String {
-    let delta = now_ms.saturating_sub(then_ms) / 1000;
-    match delta {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", delta / 60),
-        3600..=86_399 => format!("{}h ago", delta / 3600),
-        86_400..=604_799 => format!("{}d ago", delta / 86_400),
-        _ => format!("{}mo ago", delta / 2_592_000),
-    }
-}
-
 /// opencode `formatPath`: collapse home to `~`, keep relative-to-base paths short.
 pub fn format_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> String {
     let normalized = path.replace('\\', "/");
@@ -131,6 +102,7 @@ pub fn format_path(path: &str, cwd: Option<&str>, home: Option<&str>) -> String 
 
 /// Collapse a long output to at most `max_lines` lines, keeping the tail, with
 /// an opencode style `(N earlier lines)` marker. Also collapses huge lines.
+#[cfg(test)]
 pub fn collapse_tail(output: &str, max_lines: usize, max_chars: usize) -> (String, bool) {
     let cleaned = strip_ansi(output);
     let trimmed = cleaned.trim_end_matches('\n');

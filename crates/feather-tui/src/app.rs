@@ -30,7 +30,7 @@ use crate::metrics::Metrics;
 use crate::prompt_view::{self, Mode, PromptMeta, PromptState};
 use crate::sidebar::{self, SidebarData, TodoItem, TodoStatus};
 use crate::theme::Theme;
-use crate::transcript::{self, Transcript, Verbosity, ViewOptions};
+use crate::transcript::{self, Verbosity, ViewOptions};
 use crate::types::{self, ChatRow, RowImage, RowKind};
 use crate::ui;
 
@@ -73,20 +73,6 @@ enum DialogAction {
 struct ActiveDialog {
     state: DialogState,
     action: DialogAction,
-}
-
-// ---------------------------------------------------------------------------
-// Transcript cache key
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct TranscriptKey {
-    rev: u64,
-    width: usize,
-    thinking: bool,
-    grouping: bool,
-    verbosity: Verbosity,
-    timestamps: bool,
 }
 
 fn info_item(title: impl Into<String>, description: impl Into<String>) -> DialogItem {
@@ -216,7 +202,6 @@ pub struct App {
     input_queue: InputQueue,
     abort_tx: Option<tokio::sync::watch::Sender<bool>>,
     rows: Vec<ChatRow>,
-    rows_rev: u64,
     history: History,
     metrics: Metrics,
     rebuild_pending: bool,
@@ -242,9 +227,26 @@ pub struct App {
     last_max_scroll: usize,
     last_viewport_h: usize,
     last_term_width: u16,
+    /// First chat-row key visible at the top of the transcript last frame
+    /// (drives `History::evict_above`).
+    first_visible_key: Option<u64>,
+    /// Whether the transcript was pinned to the bottom when last rendered.
+    at_bottom: bool,
+    /// Previous frame's `scroll_from_bottom`, to detect downward scrolling
+    /// (drives `History::evict_above` like the GUI's `scrolling_down`).
+    last_scroll_from_bottom: usize,
     dirty: bool,
     last_draw: Instant,
-    transcript_cache: Option<(TranscriptKey, Transcript)>,
+    transcript_cache: transcript::TranscriptCache,
+    /// Cached pricing for the active model, rebuilt when the selection changes.
+    active_cost: Option<models::ModelCost>,
+    active_context_limit: u64,
+    active_cost_model: String,
+    /// Sidebar todo snapshot, refreshed only when the task store changes.
+    todos_snapshot: Vec<TodoItem>,
+    todos_dirty: bool,
+    /// Cached location label (recomputed when the working dir changes).
+    location_cache: String,
 }
 
 impl App {
@@ -264,8 +266,9 @@ impl App {
             .worker_threads(2)
             .enable_all()
             .build()?;
+        let location_cache = location_label(&root, &os_home());
         let mut prompt = PromptState::default();
-        prompt.location = Some(location_label(&root, &os_home()));
+        prompt.location = Some(location_cache.clone());
         Ok(App {
             root,
             home,
@@ -290,7 +293,6 @@ impl App {
             input_queue: InputQueue::default(),
             abort_tx: None,
             rows: Vec::new(),
-            rows_rev: 0,
             history: History::default(),
             metrics: Metrics::default(),
             rebuild_pending: false,
@@ -313,9 +315,18 @@ impl App {
             last_max_scroll: 0,
             last_viewport_h: 10,
             last_term_width: 100,
+            first_visible_key: None,
+            at_bottom: true,
+            last_scroll_from_bottom: 0,
             dirty: true,
             last_draw: Instant::now(),
-            transcript_cache: None,
+            transcript_cache: transcript::TranscriptCache::new(),
+            active_cost: None,
+            active_context_limit: 0,
+            active_cost_model: String::new(),
+            todos_snapshot: Vec::new(),
+            todos_dirty: true,
+            location_cache,
         })
     }
 
@@ -324,8 +335,35 @@ impl App {
     }
 
     fn touch_rows(&mut self) {
-        self.rows_rev = self.rows_rev.wrapping_add(1);
         self.dirty = true;
+    }
+
+    /// Recompute the cached pricing for the active model after a model change.
+    fn refresh_active_cost(&mut self) {
+        if self.active_cost_model != self.settings.model
+            || self.active_context_limit == 0
+            || self.active_cost_model.is_empty()
+        {
+            let (cost, context) = match self.catalog.as_ref() {
+                Some(catalog) => {
+                    let found = models::find(catalog, &self.settings.model);
+                    let cost = found.as_ref().and_then(|(_, _, model)| model.cost.clone());
+                    let cap = found
+                        .as_ref()
+                        .and_then(|(_, _, model)| model.context_window)
+                        .filter(|cap| *cap > 0);
+                    let limit = match cap {
+                        Some(cap) => self.settings.context_window.min(cap),
+                        None => self.settings.context_window,
+                    };
+                    (cost, limit)
+                }
+                None => (None, self.settings.context_window),
+            };
+            self.active_cost = cost;
+            self.active_context_limit = context;
+            self.active_cost_model = self.settings.model.clone();
+        }
     }
 
     fn push_row(&mut self, row: ChatRow) {
@@ -360,6 +398,7 @@ impl App {
         }
         self.agent = Some(agent);
         self.tasks = Some(tasks);
+        self.todos_dirty = true;
         self.rebuild_pending = false;
         self.touch_rows();
     }
@@ -407,6 +446,7 @@ impl App {
         self.abort_tx = None;
         self.agent = None;
         self.tasks = None;
+        self.todos_dirty = true;
         self.history = History::default();
         self.session_dir.clear();
         self.session_id.clear();
@@ -418,7 +458,7 @@ impl App {
         self.metrics = Metrics::default();
         self.input_queue = InputQueue::default();
         self.scroll_from_bottom = 0;
-        self.transcript_cache = None;
+        self.transcript_cache = transcript::TranscriptCache::new();
         self.prompt.editor.clear();
         self.prompt.mode = Mode::Normal;
         self.suppress_for = None;
@@ -435,6 +475,7 @@ impl App {
         let old = self.agent.take();
         drop(old);
         self.tasks = None;
+        self.todos_dirty = true;
         self.input_queue.clear();
         self.session_dir = dir;
         match history::build_agent(&self.root, &self.settings, false, &self.session_dir) {
@@ -461,7 +502,7 @@ impl App {
                         self.session_title_override = None;
                         self.metrics = Metrics::default();
                         self.scroll_from_bottom = 0;
-                        self.transcript_cache = None;
+                        self.transcript_cache = transcript::TranscriptCache::new();
                         self.prompt.mode = Mode::Normal;
                         self.prompt.editor.clear();
                         self.suppress_for = None;
@@ -503,7 +544,7 @@ impl App {
                     self.metrics = Metrics::default();
                     self.session_title_override = None;
                     self.scroll_from_bottom = 0;
-                    self.transcript_cache = None;
+                    self.transcript_cache = transcript::TranscriptCache::new();
                     self.touch_rows();
                 }
             }
@@ -1004,7 +1045,7 @@ impl App {
                 self.history = history;
                 self.rows = rows;
                 self.scroll_from_bottom = 0;
-                self.transcript_cache = None;
+                self.transcript_cache = transcript::TranscriptCache::new();
                 self.refresh_session_stats();
                 self.touch_rows();
                 self.push_row(ChatRow::new(
@@ -1093,13 +1134,14 @@ impl App {
 
     fn open_status_dialog(&mut self) {
         let model = self.settings.model.clone();
-        let provider = self.settings.provider.clone();
+        let provider = match model.split_once('/') {
+            Some((provider, _)) => provider.to_string(),
+            None => self.settings.provider.clone(),
+        };
         let thinking = self.current_thinking();
-        let limit = self
-            .catalog
-            .as_ref()
-            .map(|c| models::effective_context_for(c, self.settings.context_window, &model))
-            .unwrap_or(self.settings.context_window);
+        self.refresh_active_cost();
+        let limit = self.active_context_limit;
+        let cost = cost_for_usage(self.active_cost.clone(), &self.session_usage);
         let mut items = Vec::new();
         items.push(info_item("Model", model.clone()));
         items.push(info_item("Provider", provider));
@@ -1127,13 +1169,7 @@ impl App {
                 format::compact_number(limit)
             ),
         ));
-        items.push(info_item(
-            "Cost",
-            format::money(cost_for_usage(
-                models::cost_for(&self.settings.model),
-                &self.session_usage,
-            )),
-        ));
+        items.push(info_item("Cost", format::money(cost)));
         items.push(info_item(
             "Proxy",
             proxy_label(&self.proxy_catalog.selected),
@@ -1150,6 +1186,7 @@ impl App {
 
     fn open_cost_dialog(&mut self) {
         let usage = self.session_usage;
+        self.refresh_active_cost();
         let mut items = Vec::new();
         items.push(info_item(
             "Session tokens",
@@ -1165,10 +1202,11 @@ impl App {
                 None => "no billed request yet".to_string(),
             },
         ));
-        let cost = cost_for_usage(models::cost_for(&self.settings.model), &usage);
+        let active_cost = self.active_cost.clone();
+        let cost = cost_for_usage(active_cost.clone(), &usage);
         items.push(info_item(
             "Estimated cost",
-            if models::cost_for(&self.settings.model).is_some() {
+            if active_cost.is_some() {
                 format::money(cost)
             } else {
                 "unknown pricing for this model".to_string()
@@ -2960,9 +2998,6 @@ impl App {
         if self.history.poll(&mut self.rows) {
             changed = true;
         }
-        if self.history.refresh_idle(&mut self.rows) {
-            changed = true;
-        }
         if let Some(error) = self.history.error.take() {
             self.push_row(ChatRow::new(RowKind::Error, error));
             changed = true;
@@ -2984,7 +3019,7 @@ impl App {
     // -- layout data -------------------------------------------------------
 
     fn location_label(&self) -> String {
-        location_label(&self.root, &os_home())
+        self.location_cache.clone()
     }
 
     fn prompt_meta(&self) -> PromptMeta {
@@ -3019,15 +3054,10 @@ impl App {
         }
     }
 
-    fn sidebar_data(&self) -> SidebarData {
-        let limit = self
-            .catalog
-            .as_ref()
-            .map(|c| {
-                models::effective_context_for(c, self.settings.context_window, &self.settings.model)
-            })
-            .unwrap_or(self.settings.context_window);
-        let cost_usd = cost_for_usage(models::cost_for(&self.settings.model), &self.session_usage);
+    fn sidebar_data(&mut self) -> SidebarData {
+        self.refresh_active_cost();
+        let limit = self.active_context_limit;
+        let cost_usd = cost_for_usage(self.active_cost.clone(), &self.session_usage);
         let title = if let Some(title) = &self.session_title_override {
             title.clone()
         } else {
@@ -3035,9 +3065,9 @@ impl App {
                 .rows
                 .iter()
                 .find(|r| r.kind == RowKind::User)
-                .map(|r| r.text.clone())
+                .map(|r| r.text.as_str())
                 .unwrap_or_default();
-            let title = first_line_chars(&first, 60);
+            let title = first_line_chars(first, 60);
             if !title.is_empty() {
                 title
             } else if !self.session_id.is_empty() {
@@ -3046,29 +3076,33 @@ impl App {
                 "New session".into()
             }
         };
-        let todos = self
-            .tasks
-            .as_ref()
-            .map(|store| {
-                store
-                    .list()
-                    .into_iter()
-                    .map(|task| TodoItem {
-                        content: if task.title.is_empty() {
-                            task.description
-                        } else {
-                            task.title
-                        },
-                        status: match task.status.as_str() {
-                            "in_progress" => TodoStatus::InProgress,
-                            "done" | "completed" => TodoStatus::Completed,
-                            "cancelled" => TodoStatus::Cancelled,
-                            _ => TodoStatus::Pending,
-                        },
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        if self.todos_dirty {
+            self.todos_snapshot = self
+                .tasks
+                .as_ref()
+                .map(|store| {
+                    store
+                        .list()
+                        .into_iter()
+                        .map(|task| TodoItem {
+                            content: if task.title.is_empty() {
+                                task.description
+                            } else {
+                                task.title
+                            },
+                            status: match task.status.as_str() {
+                                "in_progress" => TodoStatus::InProgress,
+                                "done" | "completed" => TodoStatus::Completed,
+                                "cancelled" => TodoStatus::Cancelled,
+                                _ => TodoStatus::Pending,
+                            },
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            self.todos_dirty = false;
+        }
+        let todos = self.todos_snapshot.clone();
         SidebarData {
             title,
             context_tokens: self.session_context_tokens,
@@ -3122,33 +3156,18 @@ impl App {
             let mut max_scroll = 0usize;
             if trans_area.width > 0 && trans_area.height > 0 {
                 let trans_w = trans_area.width as usize;
-                let key = TranscriptKey {
-                    rev: self.rows_rev,
-                    width: trans_w,
-                    thinking: self.show_thinking,
-                    grouping: self.group_exploration,
+                let opts = ViewOptions {
+                    thinking_visible: self.show_thinking,
+                    group_exploration: self.group_exploration,
                     verbosity: self.verbosity,
-                    timestamps: self.show_timestamps,
+                    show_timestamps: self.show_timestamps,
+                    animations: true,
+                    width: trans_w,
                 };
-                if self
-                    .transcript_cache
-                    .as_ref()
-                    .map_or(true, |(cached, _)| *cached != key)
+                let expanded = |_: u64| -> Option<bool> { None };
+                let at_bottom = self.scroll_from_bottom == 0;
                 {
-                    let opts = ViewOptions {
-                        thinking_visible: self.show_thinking,
-                        group_exploration: self.group_exploration,
-                        verbosity: self.verbosity,
-                        show_timestamps: self.show_timestamps,
-                        animations: true,
-                        width: trans_w,
-                    };
-                    let expanded = |_: u64| -> Option<bool> { None };
-                    let transcript = transcript::build_transcript(&self.rows, &opts, &expanded);
-                    self.transcript_cache = Some((key, transcript));
-                }
-                {
-                    let transcript = &self.transcript_cache.as_ref().unwrap().1;
+                    let transcript = self.transcript_cache.update(&self.rows, &opts, &expanded);
                     max_scroll = transcript
                         .rows
                         .len()
@@ -3157,7 +3176,30 @@ impl App {
                         self.scroll_from_bottom = max_scroll;
                     }
                     let scroll = max_scroll.saturating_sub(self.scroll_from_bottom);
+                    self.first_visible_key = transcript
+                        .anchors
+                        .iter()
+                        .find(|(_, start, count)| start + count > scroll)
+                        .map(|(key, _, _)| *key);
                     transcript::draw_transcript(buf, trans_area, transcript, scroll, &self.theme);
+                }
+                self.at_bottom = at_bottom;
+                let scrolling_down = self.scroll_from_bottom < self.last_scroll_from_bottom;
+                self.last_scroll_from_bottom = self.scroll_from_bottom;
+                // Offloading parity with the GUI frame loop: once the live tail
+                // grows past the page budget (and we sit at the bottom), rebase
+                // the durable suffix onto the bounded redb page; then release
+                // fully older pages above the viewport while paging down.
+                if self.history.bound_live_tail(&mut self.rows, at_bottom) {
+                    self.dirty = true;
+                }
+                if !self.history.loading() && (scrolling_down || at_bottom) {
+                    let evicted =
+                        self.history
+                            .evict_above(&mut self.rows, self.first_visible_key, at_bottom);
+                    if evicted > 0 {
+                        self.dirty = true;
+                    }
                 }
                 self.last_viewport_h = trans_area.height as usize;
                 self.last_max_scroll = max_scroll;
@@ -3299,10 +3341,18 @@ impl App {
         let mut out = String::new();
         let mut prev: Option<ratatui::style::Color> = None;
         for y in 0..height {
+            // Wide symbols cover the following cell(s); skip them exactly like
+            // ratatui's `Buffer::diff` so a real terminal and this snapshot agree.
+            let mut covered = 0usize;
             for x in 0..width {
                 let Some(cell) = buf.cell((x, y)) else {
                     continue;
                 };
+                if covered > 0 {
+                    covered -= 1;
+                    continue;
+                }
+                covered = unicode_width::UnicodeWidthStr::width(cell.symbol()).saturating_sub(1);
                 if cell.skip {
                     continue;
                 }
@@ -3371,12 +3421,16 @@ impl App {
             if changed {
                 self.dirty = true;
             }
-            let animate = self.running || self.rows.iter().any(|r| r.streaming);
+            // Only animate while a run is live or an armed "press again"
+            // prompt is counting down; an idle TUI sleeps until input arrives.
+            let armed = |deadline: &Option<Instant>| deadline.is_some();
+            let live = self.running
+                || self.rows.iter().any(|r| r.streaming)
+                || armed(&self.prompt.interrupt_armed_until)
+                || armed(&self.prompt.esc_armed_until)
+                || self.history.loading();
             let since = self.last_draw.elapsed();
-            if self.dirty
-                || (animate && since >= Duration::from_millis(70))
-                || since >= Duration::from_millis(500)
-            {
+            if self.dirty || (live && since >= Duration::from_millis(70)) {
                 terminal.draw(|frame| {
                     let area = frame.area();
                     let buf = frame.buffer_mut();
@@ -3387,10 +3441,10 @@ impl App {
             }
             let wait = if self.dirty {
                 Duration::ZERO
-            } else if animate {
-                Duration::from_millis(40)
+            } else if live {
+                Duration::from_millis(50)
             } else {
-                Duration::from_millis(120)
+                Duration::from_millis(500)
             };
             if event::poll(wait)? {
                 let ev = event::read()?;

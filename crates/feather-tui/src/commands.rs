@@ -50,8 +50,8 @@ impl SlashCommand {
 }
 
 /// Group names that are legal for [`SlashCommand::group`].
+#[cfg(test)]
 pub const GROUPS: [&str; 5] = ["Session", "Model", "View", "Agent", "System"];
-
 /// The full registry: visible commands first (in display order), then hidden aliases.
 pub fn all() -> Vec<SlashCommand> {
     vec![
@@ -344,6 +344,7 @@ pub fn suggestions(input: &str, limit: usize) -> Vec<(String, String)> {
 }
 
 /// `"/name  description"` lines for the `/help` dialog (visible commands only).
+#[cfg(test)]
 pub fn help_lines() -> Vec<String> {
     all()
         .into_iter()

@@ -93,11 +93,8 @@ impl Metrics {
         self.running = false;
     }
 
-    pub fn active(&self) -> bool {
-        self.running && self.first_delta.is_some()
-    }
-
     /// Current tokens/sec estimate while streaming, else frozen final rate.
+    #[cfg(test)]
     pub fn rate(&self, now: Instant) -> Option<f64> {
         if let Some(rate) = self.final_rate {
             return Some(rate);
@@ -129,6 +126,7 @@ impl Metrics {
         self.final_rate
     }
 
+    #[cfg(test)]
     pub fn label(&self, now: Instant) -> Option<String> {
         let rate = self.rate(now)?;
         let prefix = if self.running && self.final_rate.is_none() {
