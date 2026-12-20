@@ -265,7 +265,7 @@ impl App {
             .enable_all()
             .build()?;
         let mut prompt = PromptState::default();
-        prompt.location = Some(location_label(&root, &home));
+        prompt.location = Some(location_label(&root, &os_home()));
         Ok(App {
             root,
             home,
@@ -2984,7 +2984,7 @@ impl App {
     // -- layout data -------------------------------------------------------
 
     fn location_label(&self) -> String {
-        location_label(&self.root, &self.home)
+        location_label(&self.root, &os_home())
     }
 
     fn prompt_meta(&self) -> PromptMeta {
@@ -3078,7 +3078,7 @@ impl App {
             cache_hit_percent: self.cache_hit_percent,
             todos,
             cwd: Some(self.root.display().to_string()),
-            home: Some(self.home.display().to_string()),
+            home: Some(os_home().display().to_string()),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }
     }
@@ -3402,10 +3402,21 @@ impl App {
     }
 }
 
+fn os_home() -> std::path::PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+}
+
 fn location_label(root: &std::path::Path, home: &std::path::Path) -> String {
     let root_s = root.to_string_lossy();
     let home_s = home.to_string_lossy();
-    let label = format::format_path(&root_s, None, Some(&home_s));
+    let label = if home_s.is_empty() {
+        root_s.replace('\\', "/")
+    } else {
+        format::format_path(&root_s, None, Some(&home_s))
+    };
     if label.is_empty() {
         root_s.to_string()
     } else {
