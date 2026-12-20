@@ -1,0 +1,21 @@
+[package]
+name = "feather-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "feather-tui binary: interactive terminal frontend replicating opencode's TUI on the unchanged feather core"
+
+[[bin]]
+name = "feather-tui"
+path = "src/main.rs"
+
+[dependencies]
+feather = { path = "../feather" }
+feather-core = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+ratatui = { version = "0.29", features = ["crossterm"] }
+crossterm = { version = "0.28", features = ["event-stream"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
