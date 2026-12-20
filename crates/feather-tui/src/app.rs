@@ -2025,6 +2025,13 @@ impl App {
     fn handle_dialog_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Ctrl+C always reaches the app-level handler so a dialog can never
+        // trap the user (an open palette/help must not swallow an interrupt).
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            self.dialog_cancel();
+            self.handle_ctrl_c();
+            return;
+        }
         let is_info = self
             .dialog
             .as_ref()
@@ -3475,5 +3482,39 @@ fn location_label(root: &std::path::Path, home: &std::path::Path) -> String {
         root_s.to_string()
     } else {
         label
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn ctrl_c_escapes_an_open_dialog_and_exits_when_idle() {
+        let mut app = App::new().expect("app");
+        app.open_help_dialog();
+        assert!(app.dialog.is_some(), "help dialog should be open");
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.dialog.is_none(), "ctrl+c must close the dialog");
+        assert!(app.exit, "ctrl+c with an empty prompt must exit");
+    }
+
+    #[test]
+    fn ctrl_c_inside_dialog_clears_typed_text_first() {
+        let mut app = App::new().expect("app");
+        app.set_prompt_text("/par");
+        app.open_help_dialog();
+        app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(app.dialog.is_none(), "dialog closes on ctrl+c");
+        assert!(
+            !app.exit,
+            "first ctrl+c clears the editor instead of exiting"
+        );
+        assert!(app.prompt.editor.is_empty(), "editor text cleared");
     }
 }
