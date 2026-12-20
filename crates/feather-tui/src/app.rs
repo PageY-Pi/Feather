@@ -3335,10 +3335,6 @@ impl App {
     pub fn snapshot_ansi(&mut self, width: u16, height: u16) -> String {
         self.last_draw = Instant::now() - Duration::from_secs(2);
         self.refresh_suggestions();
-        if !self.session_dir.as_os_str().is_empty() {
-            let dir = self.session_dir.clone();
-            self.switch_to_session(dir);
-        }
         self.drain_ops();
         self.drain_ui_events();
         self.poll_history();
@@ -3405,8 +3401,11 @@ impl App {
         out
     }
 
+    /// Resume the stored session in `dir` immediately, so a scripted prompt
+    /// or the interactive loop runs against the loaded transcript rather than
+    /// reloading (and discarding) rows after the fact.
     pub fn set_session_dir(&mut self, dir: PathBuf) {
-        self.session_dir = dir;
+        self.switch_to_session(dir);
     }
 
     // -- main loop ---------------------------------------------------------
